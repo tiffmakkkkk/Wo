@@ -1,0 +1,946 @@
+import json
+import discord
+from discord import app_commands
+from discord.ext import commands
+from database import DEFAULT_EMBED_COLOR, get_conn, is_bot_admin, now_hk_str
+
+LOG_CATEGORIES = [
+    ("default", "預設總日誌頻道", "default_channel_id"),
+    ("member", "成員變更日誌（身份組／暱稱／逾時）", "member_channel_id"),
+    ("server", "伺服器變更日誌（頻道／身份組／表情／貼圖／活動／邀請）", "server_channel_id"),
+    ("voice", "語音頻道日誌（進出／切換／伺服器靜音拒聽）", "voice_channel_id"),
+    ("message", "訊息日誌（編輯／刪除／批量刪除／置頂）", "message_channel_id"),
+    ("join_leave", "成員進出日誌（加入／離開／停權／解停權）", "join_leave_channel_id"),
+]
+
+
+def _ensure_log_table(conn):
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS server_log_settings (
+            guild_id INTEGER PRIMARY KEY,
+            enabled INTEGER DEFAULT 1,
+            default_channel_id INTEGER,
+            member_channel_id INTEGER,
+            server_channel_id INTEGER,
+            voice_channel_id INTEGER,
+            message_channel_id INTEGER,
+            join_leave_channel_id INTEGER,
+            ignored_channels TEXT DEFAULT '[]'
+        )
+        """
+    )
+
+
+def _get_log_config(guild_id: int) -> dict:
+    with get_conn() as conn:
+        _ensure_log_table(conn)
+        row = conn.execute(
+            """
+            SELECT enabled, default_channel_id, member_channel_id, server_channel_id,
+                   voice_channel_id, message_channel_id, join_leave_channel_id, ignored_channels
+            FROM server_log_settings WHERE guild_id = ?
+            """,
+            (guild_id,),
+        ).fetchone()
+    if not row:
+        return {
+            "enabled": 0,
+            "default_channel_id": None,
+            "member_channel_id": None,
+            "server_channel_id": None,
+            "voice_channel_id": None,
+            "message_channel_id": None,
+            "join_leave_channel_id": None,
+            "ignored_channels": [],
+        }
+    try:
+        ignored = json.loads(row[7] or "[]")
+        if not isinstance(ignored, list):
+            ignored = []
+    except Exception:
+        ignored = []
+    return {
+        "enabled": int(row[0] or 0),
+        "default_channel_id": row[1],
+        "member_channel_id": row[2],
+        "server_channel_id": row[3],
+        "voice_channel_id": row[4],
+        "message_channel_id": row[5],
+        "join_leave_channel_id": row[6],
+        "ignored_channels": ignored,
+    }
+
+
+def _save_log_config(guild_id: int, cfg: dict):
+    with get_conn() as conn:
+        _ensure_log_table(conn)
+        conn.execute(
+            """
+            INSERT INTO server_log_settings (
+                guild_id, enabled, default_channel_id, member_channel_id, server_channel_id,
+                voice_channel_id, message_channel_id, join_leave_channel_id, ignored_channels
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                default_channel_id = excluded.default_channel_id,
+                member_channel_id = excluded.member_channel_id,
+                server_channel_id = excluded.server_channel_id,
+                voice_channel_id = excluded.voice_channel_id,
+                message_channel_id = excluded.message_channel_id,
+                join_leave_channel_id = excluded.join_leave_channel_id,
+                ignored_channels = excluded.ignored_channels
+            """,
+            (
+                guild_id,
+                int(bool(cfg["enabled"])),
+                cfg["default_channel_id"],
+                cfg["member_channel_id"],
+                cfg["server_channel_id"],
+                cfg["voice_channel_id"],
+                cfg["message_channel_id"],
+                cfg["join_leave_channel_id"],
+                json.dumps(cfg.get("ignored_channels") or []),
+            ),
+        )
+        conn.commit()
+
+
+
+async def _resolve_role_remover(guild: discord.Guild, target: discord.Member) -> str:
+    try:
+        async for entry in guild.audit_logs(limit=6, action=discord.AuditLogAction.member_role_update):
+            if entry.target and entry.target.id == target.id:
+                now = discord.utils.utcnow()
+                if (now - entry.created_at).total_seconds() <= 15:
+                    if entry.user:
+                        return f"{entry.user.mention} (`{entry.user.id}`)"
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    return "未知／系統或自動移除"
+
+
+
+async def _get_role_actor(guild: discord.Guild, target: discord.Member, action: discord.AuditLogAction) -> str:
+    try:
+        async for entry in guild.audit_logs(limit=6, action=action):
+            if entry.target and entry.target.id == target.id:
+                if (discord.utils.utcnow() - entry.created_at).total_seconds() <= 15 and entry.user:
+                    return f"{entry.user.mention} (`{entry.user.id}`)"
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    return "未知／系統或自動操作"
+
+
+async def _send_role_change_log(
+    bot: commands.Bot,
+    before: discord.Member,
+    after: discord.Member,
+    get_log_channel_fn=None,
+):
+    added_roles = [r for r in after.roles if r not in before.roles]
+    removed_roles = [r for r in before.roles if r not in after.roles]
+    if not added_roles and not removed_roles:
+        return
+
+    channel = None
+    if callable(get_log_channel_fn):
+        try:
+            channel = await get_log_channel_fn(after.guild, "member")
+        except TypeError:
+            try:
+                channel = await get_log_channel_fn(after.guild)
+            except Exception:
+                channel = None
+        except Exception:
+            channel = None
+
+    if channel is None:
+        return
+
+    now_hk = datetime.now(timezone(timedelta(hours=8))).strftime("%Y/%m/%d %H:%M:%S (UTC+8)")
+    actor_str = "未知／系統或自動操作"
+    if removed_roles:
+        actor_str = await _get_role_actor(after.guild, after, discord.AuditLogAction.member_role_update)
+    elif added_roles:
+        actor_str = await _get_role_actor(after.guild, after, discord.AuditLogAction.member_role_update)
+
+    embed = discord.Embed(title="成員身份組變動", color=0xD5EEFF)
+    embed.add_field(name="成員", value=f"{after.mention} (`{after.id}`)", inline=False)
+    if added_roles:
+        embed.add_field(
+            name="新增身份組",
+            value=", ".join(r.mention for r in added_roles),
+            inline=False,
+        )
+    if removed_roles:
+        embed.add_field(
+            name="移除身份組",
+            value=", ".join(r.mention for r in removed_roles),
+            inline=False,
+        )
+    embed.add_field(name="操作人員", value=actor_str, inline=False)
+    embed.add_field(name="時間", value=now_hk, inline=False)
+    if after.display_avatar:
+        embed.set_thumbnail(url=after.display_avatar.url)
+
+    try:
+        await channel.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+
+async def _get_channel_actor(guild: discord.Guild, channel_id: int) -> str:
+    try:
+        async for entry in guild.audit_logs(limit=6, action=discord.AuditLogAction.channel_update):
+            if entry.target and getattr(entry.target, "id", None) == channel_id:
+                if (discord.utils.utcnow() - entry.created_at).total_seconds() <= 15 and entry.user:
+                    return f"{entry.user.mention} (`{entry.user.id}`)"
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    return "未知／系統或自動操作"
+
+
+async def _send_channel_update_log(
+    bot: commands.Bot,
+    before: discord.abc.GuildChannel,
+    after: discord.abc.GuildChannel,
+    cog=None,
+):
+    changes = []
+    if getattr(before, "name", None) != getattr(after, "name", None):
+        changes.append(f"名稱：`{before.name}` → `{after.name}`")
+    if getattr(before, "topic", None) != getattr(after, "topic", None):
+        changes.append("主題／說明已變更")
+    if getattr(before, "nsfw", None) != getattr(after, "nsfw", None):
+        changes.append(f"年齡限制：`{before.nsfw}` → `{after.nsfw}`")
+    if getattr(before, "slowmode_delay", None) != getattr(after, "slowmode_delay", None):
+        changes.append(f"慢速模式：`{before.slowmode_delay}s` → `{after.slowmode_delay}s`")
+    if getattr(before, "category", None) != getattr(after, "category", None):
+        b_cat = before.category.name if before.category else "無"
+        a_cat = after.category.name if after.category else "無"
+        changes.append(f"分類：`{b_cat}` → `{a_cat}`")
+
+    if not changes:
+        return
+
+    guild = after.guild
+    channel = None
+    if cog is not None:
+        for fn_name in ("get_log_channel", "_get_log_channel"):
+            fn = getattr(cog, fn_name, None)
+            if callable(fn):
+                for key in ("server", "channel", "guild", "member", "config", "general"):
+                    try:
+                        res = fn(guild, key)
+                        if hasattr(res, "__await__"):
+                            res = await res
+                        if res is not None:
+                            channel = res
+                            break
+                    except Exception:
+                        continue
+                if channel is None:
+                    try:
+                        res = fn(guild)
+                        if hasattr(res, "__await__"):
+                            res = await res
+                        channel = res
+                    except Exception:
+                        pass
+                if channel is not None:
+                    break
+
+    if channel is None and hasattr(bot, "get_channel"):
+        pass
+
+    if channel is None:
+        return
+
+    actor_str = await _get_channel_actor(guild, after.id)
+    now_hk = datetime.now(timezone(timedelta(hours=8))).strftime("%Y/%m/%d %H:%M:%S (UTC+8)")
+
+    embed = discord.Embed(title="🔧 頻道已更新", color=0xD5EEFF)
+    embed.add_field(name="目標頻道", value=f"{after.mention} (`{after.id}`)", inline=False)
+    embed.add_field(name="變更內容", value="\n".join(changes), inline=False)
+    embed.add_field(name="操作人員", value=actor_str, inline=False)
+    embed.add_field(name="時間", value=now_hk, inline=False)
+
+    try:
+        await channel.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+
+async def _resolve_member_role_actor(guild: discord.Guild, target: discord.Member) -> str:
+    try:
+        now = discord.utils.utcnow()
+        fallback_actor = None
+        async for entry in guild.audit_logs(limit=8, action=discord.AuditLogAction.member_role_update):
+            if entry.target and getattr(entry.target, "id", None) == target.id and entry.user:
+                if fallback_actor is None:
+                    fallback_actor = f"{entry.user.mention} (`{entry.user.id}`)"
+                if (now - entry.created_at).total_seconds() <= 30:
+                    return f"{entry.user.mention} (`{entry.user.id}`)"
+        if fallback_actor:
+            return fallback_actor
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    return "未知／系統或自動操作"
+
+
+async def _emit_role_update_embed(
+    cog,
+    before: discord.Member,
+    after: discord.Member,
+):
+    added = [r for r in after.roles if r not in before.roles]
+    removed = [r for r in before.roles if r not in after.roles]
+    if not added and not removed:
+        return
+
+    guild = after.guild
+    channel = None
+    for fn_name in ("get_log_channel", "_get_log_channel"):
+        fn = getattr(cog, fn_name, None)
+        if callable(fn):
+            for key in ("member", "role", "roles", "server", "mod", "moderation", "general"):
+                try:
+                    res = fn(guild, key)
+                    if hasattr(res, "__await__"):
+                        res = await res
+                    if res is not None:
+                        channel = res
+                        break
+                except Exception:
+                    continue
+            if channel is None:
+                try:
+                    res = fn(guild)
+                    if hasattr(res, "__await__"):
+                        res = await res
+                    channel = res
+                except Exception:
+                    pass
+            if channel is not None:
+                break
+
+    if channel is None:
+        return
+
+    actor_str = await _resolve_member_role_actor(guild, after)
+    now_hk = datetime.now(timezone(timedelta(hours=8))).strftime("%Y/%m/%d %H:%M:%S (UTC+8)")
+
+    embed = discord.Embed(title="成員身份組變動", color=0xD5EEFF)
+    embed.add_field(name="成員", value=f"{after.mention} (`{after.id}`)", inline=False)
+    if added:
+        embed.add_field(name="新增身份組", value=", ".join(r.mention for r in added), inline=False)
+    if removed:
+        embed.add_field(name="移除身份組", value=", ".join(r.mention for r in removed), inline=False)
+    embed.add_field(name="操作人員", value=actor_str, inline=False)
+    embed.add_field(name="時間", value=now_hk, inline=False)
+    if after.display_avatar:
+        embed.set_thumbnail(url=after.display_avatar.url)
+
+    try:
+        await channel.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+
+async def _get_bulk_delete_actor(guild: discord.Guild, channel_id: int) -> str:
+    try:
+        now = discord.utils.utcnow()
+        async for entry in guild.audit_logs(limit=6, action=discord.AuditLogAction.message_bulk_delete):
+            extra_channel = getattr(entry, "extra", None)
+            target_channel_id = getattr(extra_channel, "channel", None)
+            ch_id = getattr(target_channel_id, "id", None) if target_channel_id else getattr(extra_channel, "id", None)
+            if ch_id == channel_id and (now - entry.created_at).total_seconds() <= 15 and entry.user:
+                return f"{entry.user.mention} (`{entry.user.id}`)"
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    return "未知／系統或稽核日誌未記錄"
+
+
+
+async def _send_member_leave_with_roles(cog, member: discord.Member):
+    guild = member.guild
+    roles = [r for r in getattr(member, "roles", []) if r != guild.default_role]
+    roles_text = ", ".join(r.mention for r in roles) if roles else "無特殊身份組"
+
+    channel = None
+    for fn_name in ("get_log_channel", "_get_log_channel"):
+        fn = getattr(cog, fn_name, None)
+        if callable(fn):
+            for key in ("member", "leave", "join_leave", "server", "general"):
+                try:
+                    res = fn(guild, key)
+                    if hasattr(res, "__await__"):
+                        res = await res
+                    if res is not None:
+                        channel = res
+                        break
+                except Exception:
+                    continue
+            if channel is None:
+                try:
+                    res = fn(guild)
+                    if hasattr(res, "__await__"):
+                        res = await res
+                    channel = res
+                except Exception:
+                    pass
+            if channel is not None:
+                break
+
+    if channel is None:
+        return
+
+    now_hk = datetime.now(timezone(timedelta(hours=8))).strftime("%Y/%m/%d %H:%M:%S (UTC+8)")
+    embed = discord.Embed(title="成員離開伺服器", color=0xD5EEFF)
+    embed.add_field(name="成員", value=f"{member.mention} (`{member.id}`)", inline=False)
+    embed.add_field(name="原有身份組", value=roles_text, inline=False)
+    embed.add_field(name="時間", value=now_hk, inline=False)
+    if getattr(member, "display_avatar", None):
+        embed.set_thumbnail(url=member.display_avatar.url)
+
+    try:
+        await channel.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+
+async def _resolve_nick_actor(guild: discord.Guild, target: discord.Member) -> str:
+    try:
+        now = discord.utils.utcnow()
+        async for entry in guild.audit_logs(limit=6, action=discord.AuditLogAction.member_update):
+            if entry.target and getattr(entry.target, "id", None) == target.id:
+                changes_before = getattr(entry.before, "nick", None)
+                changes_after = getattr(entry.after, "nick", None)
+                if (changes_before is not None or changes_after is not None) and (now - entry.created_at).total_seconds() <= 20:
+                    if entry.user:
+                        return f"{entry.user.mention} (`{entry.user.id}`)"
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+    return f"{target.mention} (`{target.id}`)／未於稽核日誌記錄"
+
+
+async def _send_nick_change_log(cog, before: discord.Member, after: discord.Member):
+    if before.nick == after.nick:
+        return
+
+    guild = after.guild
+    channel = None
+    for fn_name in ("get_log_channel", "_get_log_channel"):
+        fn = getattr(cog, fn_name, None)
+        if callable(fn):
+            for key in ("member", "nickname", "nick", "server", "general"):
+                try:
+                    res = fn(guild, key)
+                    if hasattr(res, "__await__"):
+                        res = await res
+                    if res is not None:
+                        channel = res
+                        break
+                except Exception:
+                    continue
+            if channel is None:
+                try:
+                    res = fn(guild)
+                    if hasattr(res, "__await__"):
+                        res = await res
+                    channel = res
+                except Exception:
+                    pass
+            if channel is not None:
+                break
+
+    if channel is None:
+        return
+
+    actor_str = await _resolve_nick_actor(guild, after)
+    now_hk = datetime.now(timezone(timedelta(hours=8))).strftime("%Y/%m/%d %H:%M:%S (UTC+8)")
+    before_nick = before.nick or "(無)"
+    after_nick = after.nick or "(無)"
+
+    embed = discord.Embed(title="🪪 成員暱稱變更", color=0xD5EEFF)
+    embed.add_field(name="成員", value=f"{after.mention} (`{after.id}`)", inline=False)
+    embed.add_field(name="變更前", value=before_nick, inline=True)
+    embed.add_field(name="變更後", value=after_nick, inline=True)
+    embed.add_field(name="操作人員", value=actor_str, inline=False)
+    embed.add_field(name="時間", value=now_hk, inline=False)
+    if getattr(after, "display_avatar", None):
+        embed.set_thumbnail(url=after.display_avatar.url)
+
+    try:
+        await channel.send(embed=embed)
+    except (discord.Forbidden, discord.HTTPException):
+        pass
+
+
+
+PERM_NAME_MAP = {
+    "view_channel": "檢視頻道",
+    "manage_channels": "管理頻道",
+    "manage_permissions": "管理權限",
+    "manage_webhooks": "管理 Webhook",
+    "create_instant_invite": "建立邀請",
+    "send_messages": "發送訊息",
+    "send_messages_in_threads": "在討論串中發送訊息",
+    "create_public_threads": "建立公開討論串",
+    "create_private_threads": "建立私人討論串",
+    "embed_links": "嵌入連結",
+    "attach_files": "附加檔案",
+    "add_reactions": "新增反應",
+    "use_external_emojis": "使用外部表情符號",
+    "use_external_stickers": "使用外部貼圖",
+    "mention_everyone": "提及 @everyone、@here 和所有身分組",
+    "manage_messages": "管理訊息",
+    "manage_threads": "管理討論串",
+    "read_message_history": "讀取訊息歷史",
+    "send_tts_messages": "發送 TTS 訊息",
+    "use_application_commands": "使用應用程式指令",
+    "send_voice_messages": "發送語音訊息",
+    "send_polls": "發送投票",
+    "connect": "連接語音",
+    "speak": "說話",
+    "stream": "視訊／直播",
+    "use_voice_activation": "使用語音感應",
+    "priority_speaker": "優先發言者",
+    "mute_members": "將成員靜音",
+    "deafen_members": "將成員拒聽",
+    "move_members": "移動成員",
+    "use_soundboard": "使用音效板",
+    "use_external_sounds": "使用外部音效",
+    "request_to_speak": "請求發言",
+    "manage_events": "管理活動",
+    "create_events": "建立活動",
+    "bypass_slowmode": "略過慢速模式",
+}
+
+
+def _perm_label(perm_key: str) -> str:
+    return PERM_NAME_MAP.get(perm_key, perm_key)
+
+
+def _format_all_channel_overwrites(channel: discord.abc.GuildChannel) -> list[tuple[str, str]]:
+    """將頻道所有身分組／成員的權限覆寫格式化為 Embed 欄位清單 [(欄位標題, 內容), ...]"""
+    fields: list[tuple[str, str]] = []
+    overwrites = getattr(channel, "overwrites", {}) or {}
+    for target, overwrite in overwrites.items():
+        lines = []
+        for perm_key, value in overwrite:
+            if value is True:
+                lines.append(f"{_perm_label(perm_key)}: ✅")
+            elif value is False:
+                lines.append(f"{_perm_label(perm_key)}: ❌")
+        if not lines:
+            continue
+
+        if isinstance(target, discord.Role):
+            header = f"身分組覆寫：{target.name}" if target.is_default() else f"身分組覆寫：{target.mention}"
+        else:
+            header = f"成員覆寫：{target.mention}"
+
+        chunk = ""
+        part_idx = 1
+        for line in lines:
+            candidate = f"{chunk}\n{line}" if chunk else line
+            if len(candidate) > 1000:
+                title = header if part_idx == 1 else f"{header} ({part_idx})"
+                fields.append((title, chunk))
+                chunk = line
+                part_idx += 1
+            else:
+                chunk = candidate
+        if chunk:
+            title = header if part_idx == 1 else f"{header} ({part_idx})"
+            fields.append((title, chunk))
+    return fields
+
+
+def _format_overwrite_diff(
+    before: discord.abc.GuildChannel,
+    after: discord.abc.GuildChannel,
+) -> list[tuple[str, str]]:
+    """比對頻道更新前後的權限覆寫差異，僅列出有變更的項目"""
+    fields: list[tuple[str, str]] = []
+    b_map = getattr(before, "overwrites", {}) or {}
+    a_map = getattr(after, "overwrites", {}) or {}
+    all_targets = list(dict.fromkeys(list(b_map.keys()) + list(a_map.keys())))
+
+    def _state_icon(val):
+        if val is True:
+            return "✅"
+        if val is False:
+            return "❌"
+        return "➖"
+
+    for target in all_targets:
+        b_ow = dict(b_map.get(target, discord.PermissionOverwrite()))
+        a_ow = dict(a_map.get(target, discord.PermissionOverwrite()))
+        diff_lines = []
+        for perm_key in a_ow.keys():
+            old_v = b_ow.get(perm_key)
+            new_v = a_ow.get(perm_key)
+            if old_v != new_v:
+                diff_lines.append(f"{_perm_label(perm_key)}: {_state_icon(old_v)} → {_state_icon(new_v)}")
+        if not diff_lines:
+            continue
+
+        if isinstance(target, discord.Role):
+            header = f"權限變更（{target.name}）" if target.is_default() else f"權限變更（{target.mention}）"
+        else:
+            header = f"權限變更（{target.mention}）"
+
+        chunk = ""
+        part_idx = 1
+        for line in diff_lines:
+            candidate = f"{chunk}\n{line}" if chunk else line
+            if len(candidate) > 1000:
+                title = header if part_idx == 1 else f"{header} ({part_idx})"
+                fields.append((title, chunk))
+                chunk = line
+                part_idx += 1
+            else:
+                chunk = candidate
+        if chunk:
+            title = header if part_idx == 1 else f"{header} ({part_idx})"
+            fields.append((title, chunk))
+    return fields
+
+
+class LoggingCog(commands.Cog):
+    def __init__(self, bot: commands.Bot):
+        self.bot = bot
+        with get_conn() as conn:
+            _ensure_log_table(conn)
+            conn.commit()
+
+    def _resolve_channel(self, guild: discord.Guild, category: str) -> discord.TextChannel | None:
+        cfg = _get_log_config(guild.id)
+        if not cfg.get("enabled"):
+            return None
+        col_map = {
+            "member": "member_channel_id",
+            "server": "server_channel_id",
+            "voice": "voice_channel_id",
+            "message": "message_channel_id",
+            "join_leave": "join_leave_channel_id",
+        }
+        specific_id = cfg.get(col_map.get(category, "")) if category in col_map else None
+        target_id = specific_id or cfg.get("default_channel_id")
+        if not target_id:
+            return None
+        ch = guild.get_channel(target_id)
+        return ch if isinstance(ch, discord.TextChannel) else None
+
+    def _is_ignored(self, guild_id: int, channel_id: int | None) -> bool:
+        if not channel_id:
+            return False
+        cfg = _get_log_config(guild_id)
+        return channel_id in (cfg.get("ignored_channels") or [])
+
+    async def _send_log(
+        self,
+        guild: discord.Guild,
+        category: str,
+        title: str,
+        fields: list[tuple[str, str, bool]],
+        source_channel_id: int | None = None,
+    ):
+        if self._is_ignored(guild.id, source_channel_id):
+            return
+        ch = self._resolve_channel(guild, category)
+        if not ch:
+            return
+        embed = discord.Embed(
+            title=title,
+            color=discord.Color.from_str(DEFAULT_EMBED_COLOR),
+        )
+        for name, val, inline in fields:
+            embed.add_field(name=name, value=(val or "無")[:1024], inline=inline)
+        embed.set_footer(text=f"{now_hk_str()} (UTC+8)")
+        try:
+            await ch.send(embed=embed)
+        except (discord.Forbidden, discord.HTTPException):
+            pass
+
+    @app_commands.command(name="開啟日誌", description="開啟伺服器、訊息、成員與語音監聽紀錄（管理員專用）")
+    @app_commands.describe(頻道="（可選）接收日誌的文字頻道，不填則為當前頻道")
+    @is_bot_admin()
+    async def enable_logs(self, interaction: discord.Interaction, 頻道: discord.TextChannel = None):
+        if not interaction.guild:
+            return
+        target = 頻道 or (interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None)
+        if not target:
+            await interaction.response.send_message("<a:rivory_cross:1574809561204916264> 請指定文字頻道。", ephemeral=True)
+            return
+        cfg = _get_log_config(interaction.guild.id)
+        cfg["enabled"] = 1
+        cfg["default_channel_id"] = target.id
+        _save_log_config(interaction.guild.id, cfg)
+        await interaction.response.send_message(
+            f"<a:rivory_tick:1574809294598053929> 已開啟伺服器日誌監聽，預設發送至 {target.mention}。",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="日誌分流", description="設定各類別日誌分流頻道或切換忽略頻道（管理員專用）")
+    @app_commands.describe(
+        類別="選擇要設定的日誌類別",
+        頻道="目標文字頻道（不填則清除該類別專屬分流，改用預設頻道）",
+        切換忽略頻道="（可選）勾選以將指定頻道加入或移出日誌忽略清單",
+    )
+    @app_commands.choices(
+        類別=[
+            app_commands.Choice(name="預設總日誌頻道", value="default"),
+            app_commands.Choice(name="成員變更日誌", value="member"),
+            app_commands.Choice(name="伺服器變更日誌", value="server"),
+            app_commands.Choice(name="語音頻道日誌", value="voice"),
+            app_commands.Choice(name="訊息日誌", value="message"),
+            app_commands.Choice(name="成員進出日誌", value="join_leave"),
+        ]
+    )
+    @is_bot_admin()
+    async def route_logs(
+        self,
+        interaction: discord.Interaction,
+        類別: app_commands.Choice[str],
+        頻道: discord.TextChannel = None,
+        切換忽略頻道: discord.TextChannel = None,
+    ):
+        if not interaction.guild:
+            return
+        cfg = _get_log_config(interaction.guild.id)
+        col_map = dict((k, col) for k, _, col in LOG_CATEGORIES)
+        col_name = col_map[類別.value]
+        cfg[col_name] = 頻道.id if 頻道 else None
+
+        ignore_note = ""
+        if 切換忽略頻道 is not None:
+            ign = list(cfg.get("ignored_channels") or [])
+            if 切換忽略頻道.id in ign:
+                ign.remove(切換忽略頻道.id)
+                ignore_note = f"\n• 已將 {切換忽略頻道.mention} 移出日誌忽略清單"
+            else:
+                ign.append(切換忽略頻道.id)
+                ignore_note = f"\n• 已將 {切換忽略頻道.mention} 加入日誌忽略清單"
+            cfg["ignored_channels"] = ign
+
+        _save_log_config(interaction.guild.id, cfg)
+        ch_desc = 頻道.mention if 頻道 else "已清除（改用預設總日誌頻道）"
+        await interaction.response.send_message(
+            f"<a:rivory_tick:1574809294598053929> 已更新 **{類別.name}** ➔ {ch_desc}{ignore_note}",
+            ephemeral=True,
+        )
+
+    @app_commands.command(name="關閉日誌", description="關閉本伺服器的後台日誌監聽系統（管理員專用）")
+    @is_bot_admin()
+    async def disable_logs(self, interaction: discord.Interaction):
+        if not interaction.guild:
+            return
+        cfg = _get_log_config(interaction.guild.id)
+        cfg["enabled"] = 0
+        _save_log_config(interaction.guild.id, cfg)
+        await interaction.response.send_message("<a:rivory_tick:1574809294598053929> 已關閉本伺服器日誌監聽。", ephemeral=True)
+
+    @commands.Cog.listener()
+    async def on_message_delete(self, message: discord.Message):
+        if not message.guild or message.author.bot:
+            return
+        content = (message.content or "（無文字內容，可能為附件或 Embed）")[:900]
+        await self._send_log(
+            message.guild,
+            "message",
+            "🗑️ 訊息已刪除",
+            [
+                ("作者", f"{message.author.mention} (`{message.author.id}`)", True),
+                ("頻道", message.channel.mention, True),
+                ("內容", content, False),
+            ],
+            source_channel_id=message.channel.id,
+        )
+
+    @commands.Cog.listener()
+    async def on_bulk_message_delete(self, messages: list[discord.Message]):
+        if not messages:
+            return
+        guild = messages[0].guild
+        ch = messages[0].channel
+        if not guild:
+            return
+        await self._send_log(
+            guild,
+            "message",
+            "🧹 批量刪除訊息",
+            [
+                ("頻道", ch.mention, True),
+                ("刪除數量", f"`{len(messages)}` 則", True),
+            ],
+            source_channel_id=ch.id,
+        )
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        if not after.guild or after.author.bot or before.content == after.content:
+            return
+        b_txt = (before.content or "（空）")[:500]
+        a_txt = (after.content or "（空）")[:500]
+        await self._send_log(
+            after.guild,
+            "message",
+            "✏️ 訊息已編輯",
+            [
+                ("作者", f"{after.author.mention} (`{after.author.id}`)", True),
+                ("頻道", after.channel.mention, True),
+                ("修改前", b_txt, False),
+                ("修改後", a_txt, False),
+            ],
+            source_channel_id=after.channel.id,
+        )
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        if not member.guild:
+            return
+        await self._send_log(
+            member.guild,
+            "join_leave",
+            "📥 成員加入伺服器",
+            [
+                ("成員", f"{member.mention} (`{member.id}`)", True),
+                ("帳號建立時間", discord.utils.format_dt(member.created_at, style="R"), True),
+            ],
+        )
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member: discord.Member):
+        if not member.guild:
+            return
+        await self._send_log(
+            member.guild,
+            "join_leave",
+            "📤 成員離開伺服器",
+            [
+                ("成員", f"{member.mention} (`{member.name}` / `{member.id}`)", False),
+            ],
+        )
+
+    @commands.Cog.listener()
+    async def on_member_ban(self, guild: discord.Guild, user: discord.User):
+        await self._send_log(
+            guild,
+            "join_leave",
+            "🔨 成員遭到停權",
+            [("使用者", f"{user.mention} (`{user.name}` / `{user.id}`)", False)],
+        )
+
+    @commands.Cog.listener()
+    async def on_member_unban(self, guild: discord.Guild, user: discord.User):
+        await self._send_log(
+            guild,
+            "join_leave",
+            "🔓 成員解除停權",
+            [("使用者", f"{user.mention} (`{user.name}` / `{user.id}`)", False)],
+        )
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before: discord.Member, after: discord.Member):
+        if not after.guild:
+            return
+        if before.nick != after.nick:
+            await self._send_log(
+                after.guild,
+                "member",
+                "🏷️ 成員暱稱變更",
+                [
+                    ("成員", f"{after.mention} (`{after.id}`)", False),
+                    ("變更前", before.nick or "（無）", True),
+                    ("變更後", after.nick or "（無）", True),
+                ],
+            )
+        if before.roles != after.roles:
+            added = [r.mention for r in after.roles if r not in before.roles]
+            removed = [r.mention for r in before.roles if r not in after.roles]
+            if added or removed:
+                fields = [("成員", f"{after.mention} (`{after.id}`)", False)]
+                if added:
+                    fields.append(("新增身份組", " ".join(added), False))
+                if removed:
+                    fields.append(("移除身份組", " ".join(removed), False))
+                await self._send_log(after.guild, "member", "🎭 成員身份組變更", fields)
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+        if not member.guild or member.bot:
+            return
+        if before.channel is None and after.channel is not None:
+            await self._send_log(
+                member.guild,
+                "voice",
+                "🔊 進入語音頻道",
+                [("成員", member.mention, True), ("頻道", after.channel.mention, True)],
+                source_channel_id=after.channel.id,
+            )
+        elif before.channel is not None and after.channel is None:
+            await self._send_log(
+                member.guild,
+                "voice",
+                "🔇 離開語音頻道",
+                [("成員", member.mention, True), ("頻道", before.channel.mention, True)],
+                source_channel_id=before.channel.id,
+            )
+        elif before.channel and after.channel and before.channel.id != after.channel.id:
+            await self._send_log(
+                member.guild,
+                "voice",
+                "🔀 切換語音頻道",
+                [
+                    ("成員", member.mention, False),
+                    ("原本頻道", before.channel.mention, True),
+                    ("目前頻道", after.channel.mention, True),
+                ],
+                source_channel_id=after.channel.id,
+            )
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        await self._send_log(
+            channel.guild,
+            "server",
+            "➕ 建立頻道",
+            [("名稱", f"{channel.mention} (`{channel.name}`)", True), ("類型", str(channel.type), True)],
+            source_channel_id=channel.id,
+        )
+
+    @commands.Cog.listener()
+    async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
+        await self._send_log(
+            channel.guild,
+            "server",
+            "➖ 刪除頻道",
+            [("名稱", f"`{channel.name}` (`{channel.id}`)", True), ("類型", str(channel.type), True)],
+            source_channel_id=channel.id,
+        )
+
+    @commands.Cog.listener()
+    async def on_guild_role_create(self, role: discord.Role):
+        await self._send_log(role.guild, "server", "🛡️ 建立身份組", [("名稱", f"{role.mention} (`{role.id}`)", False)])
+
+    @commands.Cog.listener()
+    async def on_guild_role_delete(self, role: discord.Role):
+        await self._send_log(role.guild, "server", "🗑️ 刪除身份組", [("名稱", f"`{role.name}` (`{role.id}`)", False)])
+
+
+
+    @commands.Cog.listener()
+    async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+        await _send_channel_update_log(self.bot, before, after, self)
+
+async def setup(bot: commands.Bot):
+    await bot.add_cog(LoggingCog(bot))

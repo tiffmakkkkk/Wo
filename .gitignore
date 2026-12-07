@@ -1,0 +1,9 @@
+.env
+.env.*
+02bot.py
+blacklist.py
+*.db
+*.sqlite3
+__pycache__/
+*.py[cod]
+.DS_Store
