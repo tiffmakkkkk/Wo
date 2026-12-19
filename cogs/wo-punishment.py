@@ -584,4 +584,3 @@ class PunishmentRecordCog(commands.Cog):
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(PunishmentRecordCog(bot))
-```[span_2](start_span)[span_2](end_span)
