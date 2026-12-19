@@ -4,6 +4,10 @@ from discord import app_commands
 from discord.ext import commands
 from database import DEFAULT_EMBED_COLOR, is_bot_admin, now_hk_str
 
+TICK_EMOJI = "<a:rivory_tick:1580161845518536824>"
+CROSS_EMOJI = "<a:rivory_cross:1580161520191672433>"
+WARN_EMOJI = "<a:warn:1580161540601151538>"
+
 
 class AdminCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -30,13 +34,13 @@ class AdminCog(commands.Cog):
             self.bot.tree.copy_global_to(guild=interaction.guild)
             synced = await self.bot.tree.sync(guild=interaction.guild)
             await interaction.followup.send(
-                f"<a:rivory_tick:1574809294598053929> 已同步 **`{len(synced)}`** 個斜線指令至 **{interaction.guild.name}**。",
+                f"{TICK_EMOJI} 已同步 **`{len(synced)}`** 個斜線指令至 **{interaction.guild.name}**。",
                 ephemeral=True,
             )
         else:
             synced = await self.bot.tree.sync()
             await interaction.followup.send(
-                f"<a:rivory_tick:1574809294598053929> 已同步 **`{len(synced)}`** 個全域斜線指令。",
+                f"{TICK_EMOJI} 已同步 **`{len(synced)}`** 個全域斜線指令。",
                 ephemeral=True,
             )
 
@@ -56,12 +60,12 @@ class AdminCog(commands.Cog):
             else:
                 await self.bot.load_extension(ext_name)
             await interaction.response.send_message(
-                f"<a:rivory_tick:1574809294598053929> 已重新載入 `{ext_name}`。",
+                f"{TICK_EMOJI} 已重新載入 `{ext_name}`。",
                 ephemeral=True,
             )
         except Exception as e:
             await interaction.response.send_message(
-                f"<a:rivory_cross:1574809561204916264> 重載 `{ext_name}` 失敗：{e}",
+                f"{CROSS_EMOJI} 重載 `{ext_name}` 失敗：{e}",
                 ephemeral=True,
             )
 

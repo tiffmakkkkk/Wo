@@ -6,10 +6,20 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from database import DEFAULT_EMBED_COLOR, HK_TZ, get_conn, has_bot_admin_permission, is_bot_admin
 
+TICK_EMOJI = "<a:rivory_tick:1580161845518536824>"
+CROSS_EMOJI = "<a:rivory_cross:1580161520191672433>"
+WARN_EMOJI = "<a:warn:1580161540601151538>"
+LETTER_EMOJI = "<:letter:1583351241398820885>"
+ARROE_EMOJI = "<a:Double_headed_arrow:1580161597698084934>"
+BIN_EMOJI = "<:Bin:1583354336715612181>"
+CAKE_EMOJI = "<:Birthday_cake:1583361216204636262>"
+POPPER_EMOJI = "<a:party_popper:1583363944679215125>"
+MELODY_EMOJI = "<:Melody:1583370088243798139>"
+
 DEFAULT_XP_MIN = 15
 DEFAULT_XP_MAX = 25
 DEFAULT_COOLDOWN = 60
-DEFAULT_LEVELUP_MSG = "🎉 恭喜 {mention} 升至 **Lv.{level}**！"
+DEFAULT_LEVELUP_MSG = "{POPPER_EMOJI} 恭喜 {mention} 升至 **Lv.{level}**！"
 
 
 def _xp_for_next_level(level: int) -> int:
@@ -122,7 +132,7 @@ class LevelingCog(commands.Cog):
                 """
                 CREATE TABLE IF NOT EXISTS level_settings (
                     guild_id INTEGER PRIMARY KEY,
-                    enabled INTEGER DEFAULT 1,
+                    enabled INTEGER DEFAULT 0,
                     announce_mode TEXT DEFAULT 'current',
                     announce_channel_id INTEGER,
                     xp_min INTEGER DEFAULT 15,
@@ -346,7 +356,7 @@ class LevelingCog(commands.Cog):
         )
         if granted_roles:
             roles_str = "、".join(r.mention for r in granted_roles)
-            msg_text += f"\n🎁 已自動解鎖獎勵身分組：{roles_str}"
+            msg_text += f"\n{POPPER_EMOJI} 已自動解鎖獎勵身分組：{roles_str}"
         try:
             await target_ch.send(msg_text)
         except (discord.Forbidden, discord.HTTPException):
@@ -389,7 +399,7 @@ class LevelingCog(commands.Cog):
                 .replace("{rank}", str(rank_num))
             )
         else:
-            card_title = f"🌊 {target.display_name} 的海潮等級檔案"
+            card_title = f"{MELODY_EMOJI} {target.display_name} 的等級檔案"
 
         color_str = card_cfg["color_hex"].strip() or DEFAULT_EMBED_COLOR
         try:
@@ -437,7 +447,7 @@ class LevelingCog(commands.Cog):
 
         if not rows:
             await interaction.response.send_message(
-                f"❌ 目前尚無任何成員的經驗值記錄，在頻道聊天即可開始累積經驗！",
+                f"{CROSS_EMOJI} 目前尚無任何成員的經驗值記錄，在頻道聊天即可開始累積經驗！",
                 ephemeral=True,
             )
             return
@@ -490,7 +500,7 @@ class LevelingCog(commands.Cog):
     ):
         if not has_bot_admin_permission(interaction):
             await interaction.response.send_message(
-                f"❌ 權限不足！只有伺服器管理員或「團內管理員」可使用此指令。",
+                f"{CROSS_EMOJI} 權限不足！只有伺服器管理員或「團內管理員」可使用此指令。",
                 ephemeral=True,
             )
             return
@@ -540,7 +550,7 @@ class LevelingCog(commands.Cog):
             "off": "靜默升級（不發通知）",
         }
         embed = discord.Embed(
-            title=f"✅ 等級系統設定已更新",
+            title=f"{TICK_EMOJI} 等級系統設定已更新",
             color=discord.Color.from_str(DEFAULT_EMBED_COLOR),
         )
         embed.add_field(name="系統狀態", value="已啟用" if 啟用 else "已停用（文字與語音均暫停計算）", inline=True)
@@ -555,7 +565,7 @@ class LevelingCog(commands.Cog):
     async def toggle_ignored_channel(self, interaction: discord.Interaction, 頻道: discord.TextChannel):
         if not has_bot_admin_permission(interaction):
             await interaction.response.send_message(
-                f"❌ 權限不足！只有伺服器管理員或「團內管理員」可使用此指令。",
+                f"{WARN_EMOJI} 權限不足！只有伺服器管理員或「團內管理員」可使用此指令。",
                 ephemeral=True,
             )
             return
@@ -579,7 +589,7 @@ class LevelingCog(commands.Cog):
                 action_text = f"已將 {頻道.mention} **加入**免算名單，在該頻道發言將不再計算經驗值。"
             conn.commit()
 
-        await interaction.response.send_message(f"✅ {action_text}", ephemeral=True)
+        await interaction.response.send_message(f"{TICK_EMOJI} {action_text}", ephemeral=True)
 
     @app_commands.command(name="等級身分組", description="設定達到指定等級自動發放的獎勵身分組（不填身分組則移除該等級獎勵）")
     @app_commands.describe(
@@ -594,7 +604,7 @@ class LevelingCog(commands.Cog):
     ):
         if not has_bot_admin_permission(interaction):
             await interaction.response.send_message(
-                f"❌ 權限不足！只有伺服器管理員或「團內管理員」可使用此指令。",
+                f"{WARN_EMOJI} 權限不足！只有伺服器管理員或「團內管理員」可使用此指令。",
                 ephemeral=True,
             )
             return
@@ -605,7 +615,7 @@ class LevelingCog(commands.Cog):
                     "DELETE FROM level_rewards WHERE guild_id = ? AND level = ?",
                     (interaction.guild.id, 等級),
                 )
-                msg = f"✅ 已移除 **`Lv.{等級}`** 的身分組獎勵綁定。"
+                msg = f"{TICK_EMOJI} 已移除 **`Lv.{等級}`** 的身分組獎勵綁定。"
             else:
                 conn.execute(
                     """
@@ -615,7 +625,7 @@ class LevelingCog(commands.Cog):
                     """,
                     (interaction.guild.id, 等級, 身分組.id),
                 )
-                msg = f"✅ 已設定達到 **`Lv.{等級}`** 時自動發放身分組 {身分組.mention}。"
+                msg = f"{TICK_EMOJI} 已設定達到 **`Lv.{等級}`** 時自動發放身分組 {身分組.mention}。"
 
             all_rewards = conn.execute(
                 "SELECT level, role_id FROM level_rewards WHERE guild_id = ? ORDER BY level ASC",
@@ -641,11 +651,11 @@ class LevelingCog(commands.Cog):
         數值="輸入目標等級（如 0 或 10）或經驗值數量（如 0 或 500）"
     )
     @app_commands.choices(操作方式=[
-        app_commands.Choice(name="🎯 直接設定至指定等級", value="set_level"),
-        app_commands.Choice(name="🔄 重設等級與經驗值（歸零）", value="reset_level"),
-        app_commands.Choice(name="➕ 增加指定經驗值", value="add_xp"),
-        app_commands.Choice(name="➖ 扣除指定經驗值", value="remove_xp"),
-        app_commands.Choice(name="🔢 直接設定當前經驗值", value="set_xp")
+        app_commands.Choice(name="直接設定至指定等級", value="set_level"),
+        app_commands.Choice(name="重設等級與經驗值（歸零）", value="reset_level"),
+        app_commands.Choice(name="增加指定經驗值", value="add_xp"),
+        app_commands.Choice(name="扣除指定經驗值", value="remove_xp"),
+        app_commands.Choice(name="直接設定當前經驗值", value="set_xp")
     ])
     @is_bot_admin()
     async def adjust_member_xp(
@@ -659,14 +669,14 @@ class LevelingCog(commands.Cog):
             return
         if 成員.bot:
             await interaction.response.send_message(
-                f"❌ 不能對機器人調整等級或經驗值。",
+                f"{CROSS_EMOJI} 不能對機器人調整等級或經驗值。",
                 ephemeral=True
             )
             return
         mode = 操作方式.value
         if 數值 < 0:
             await interaction.response.send_message(
-                f"❌ 數值不能小於 `0`。",
+                f"{CROSS_EMOJI} 數值不能小於 `0`。",
                 ephemeral=True
             )
             return
@@ -757,7 +767,7 @@ class LevelingCog(commands.Cog):
                             pass
 
         embed = discord.Embed(
-            title="✨ 等級與經驗值已調整",
+            title="{MELODY_EMOJI}等級與經驗值已調整",
             color=discord.Color.from_str(DEFAULT_EMBED_COLOR)
         )
         embed.add_field(name="目標成員", value=f"{成員.mention} (`{成員.id}`)", inline=False)
@@ -765,7 +775,7 @@ class LevelingCog(commands.Cog):
         embed.add_field(name="調整前", value=f"Lv.**{old_level}**（`{old_xp}` XP）", inline=True)
         embed.add_field(name="調整後", value=f"Lv.**{new_level}**（`{new_xp}` 總 XP）", inline=True)
         if granted_roles:
-            embed.add_field(name="🎁 自動補發獎勵身份組", value=" ".join(granted_roles), inline=False)
+            embed.add_field(name="自動補發獎勵身份組", value=" ".join(granted_roles), inline=False)
         embed.set_footer(text=f"操作管理員：{interaction.user.display_name}")
 
         await interaction.response.send_message(embed=embed)
@@ -775,7 +785,7 @@ class LevelingCog(commands.Cog):
             """
             CREATE TABLE IF NOT EXISTS voice_xp_settings (
                 guild_id INTEGER PRIMARY KEY,
-                enabled INTEGER DEFAULT 1,
+                enabled INTEGER DEFAULT 0,
                 xp_per_tick INTEGER DEFAULT 10,
                 interval_seconds INTEGER DEFAULT 60,
                 ignore_self_mute INTEGER DEFAULT 1,
@@ -943,7 +953,7 @@ class LevelingCog(commands.Cog):
             title="🎙️ 語音經驗值設定已更新",
             color=discord.Color.from_str(DEFAULT_EMBED_COLOR),
         )
-        embed.add_field(name="狀態", value="✅ 已啟用" if 啟用 else "⛔ 已停用", inline=True)
+        embed.add_field(name="狀態", value="{TICK_EMOJI}已啟用" if 啟用 else "{CROSS_EMOJI}已停用", inline=True)
         embed.add_field(name="每次獲得經驗", value=f"`{每次經驗}` XP / 分鐘", inline=True)
         embed.add_field(name="排除自閉麥／AFK", value="是" if 排除自閉麥 else "否（仍排除 AFK 頻道）", inline=True)
         embed.set_footer(text=f"更新時間：{hk_now}")
@@ -986,7 +996,7 @@ class LevelingCog(commands.Cog):
                             discord.Color.from_str(c_val)
                         except ValueError:
                             await interaction.response.send_message(
-                                f"❌ 色碼格式無效，請輸入正確的 Hex 色碼（例如 `#d5eeff`）。",
+                                f"{CROSS_EMOJI} 色碼格式無效，請輸入正確的 Hex 色碼（例如 `#d5eeff`）。",
                                 ephemeral=True,
                             )
                             return
@@ -1002,7 +1012,7 @@ class LevelingCog(commands.Cog):
                         new_thumb = t_val
                     else:
                         await interaction.response.send_message(
-                            f"❌ 縮圖網址必須以 `https://` 或 `http://` 開頭，或輸入 `清除`。",
+                            f"{CROSS_EMOJI} 縮圖網址必須以 `https://` 或 `http://` 開頭，或輸入 `清除`。",
                             ephemeral=True,
                         )
                         return
@@ -1013,7 +1023,7 @@ class LevelingCog(commands.Cog):
                     b_val = 進度條字元.strip()
                     if b_val and len(b_val) < 2:
                         await interaction.response.send_message(
-                            f"❌ 進度條字元至少需要 2 個字元（例如 `▰▱`）。",
+                            f"{CROSS_EMOJI} 進度條字元至少需要 2 個字元（例如 `▰▱`）。",
                             ephemeral=True,
                         )
                         return
@@ -1035,7 +1045,7 @@ class LevelingCog(commands.Cog):
 
         now_str = datetime.datetime.now(HK_TZ).strftime("%Y/%m/%d %H:%M")
         embed = discord.Embed(
-            title=f"✅ 等級查詢卡片樣式已更新",
+            title=f"{TICK_EMOJI} 等級查詢卡片樣式已更新",
             color=discord.Color.from_str(new_color or DEFAULT_EMBED_COLOR),
         )
         embed.add_field(name="標題格式", value=f"`{new_title or '預設（ {name} 的等級檔案）'}`", inline=False)

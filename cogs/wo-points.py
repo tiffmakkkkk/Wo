@@ -13,24 +13,6 @@ CROSS_EMOJI = "<a:rivory_cross:1574809561204916264>"
 WARN_EMOJI = "⚠️"
 RIGHT_ARROW_EMOJI = "➔"
 
-DEFAULT_REASON_CHOICES = [
-    "有活躍",
-    "有活躍及做事",
-    "統計業績",
-    "發佈公告",
-    "互宣",
-    "交接",
-    "宣傳",
-    "處理客服單",
-    "接待",
-    "做卡",
-    "策劃活動",
-    "排版",
-    "說話",
-    "該職位業績最高",
-    "其他",
-]
-
 
 def _now_str() -> str:
     return datetime.datetime.now(HK_TZ).strftime("%Y/%m/%d %H:%M")
@@ -293,42 +275,6 @@ def _build_remove_points_embed(
     )
 
 
-class AddReasonSelect(discord.ui.Select):
-    def __init__(self, cog: "PointsCog", pending: dict):
-        self.cog = cog
-        self.pending = pending
-        options = [discord.SelectOption(label=r, value=r) for r in DEFAULT_REASON_CHOICES[:25]]
-        super().__init__(
-            placeholder="請選擇加分原因...",
-            min_values=1,
-            max_values=1,
-            options=options,
-        )
-
-    async def callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.pending["operator_id"]:
-            await interaction.response.send_message(
-                f"{WARN_EMOJI} 只有發起此加分調整的管理員可以選擇原因。",
-                ephemeral=True,
-            )
-            return
-
-        chosen_reason = self.values[0]
-        await self.cog._execute_add_points(
-            interaction=interaction,
-            target=self.pending["target"],
-            amount=self.pending["amount"],
-            reason=chosen_reason,
-            from_select=True,
-        )
-
-
-class AddReasonView(discord.ui.View):
-    def __init__(self, cog: "PointsCog", pending: dict):
-        super().__init__(timeout=120)
-        self.add_item(AddReasonSelect(cog, pending))
-
-
 class PointsCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -506,57 +452,12 @@ class PointsCog(commands.Cog):
 
     # ── 管理員 ─────────────────────────────────────────────────────
 
-    async def _execute_add_points(
-        self,
-        interaction: discord.Interaction,
-        target: discord.Member,
-        amount: int,
-        reason: str,
-        from_select: bool = False,
-    ):
-        try:
-            with get_conn() as conn:
-                ensure_points_tables(conn)
-                begin_write(conn)
-                before = get_balance(conn, interaction.guild.id, target.id)
-                after = change_points(
-                    conn,
-                    interaction.guild.id,
-                    target.id,
-                    amount,
-                    reason,
-                    interaction.user.id,
-                )
-                conn.commit()
-        except ValueError as e:
-            if from_select:
-                await interaction.response.edit_message(content=f"❌ 加分失敗：{e}", view=None)
-            else:
-                await interaction.response.send_message(f"❌ 加分失敗：{e}", ephemeral=True)
-            return
-
-        embed = _build_add_points_embed(
-            target_mention=target.mention,
-            amount=amount,
-            before=before,
-            after=after,
-            reason=reason,
-            handler_mention=interaction.user.mention,
-        )
-
-        if from_select:
-            await interaction.response.edit_message(content=f"✅ 已完成加分", view=None)
-            if interaction.channel:
-                await interaction.channel.send(embed=embed)
-        else:
-            await interaction.response.send_message(embed=embed, ephemeral=False)
-
     @app_commands.command(name="加積分", description="增加成員積分並公開發送通知（管理員專用）")
     @app_commands.default_permissions(administrator=True)
     @app_commands.describe(
         成員="要增加積分的成員",
         數量="增加的積分數量",
-        原因="（可選）直接填寫原因；留空則跳出原因選單",
+        原因="增加積分的原因",
     )
     @is_bot_admin()
     async def add_points(
@@ -564,7 +465,7 @@ class PointsCog(commands.Cog):
         interaction: discord.Interaction,
         成員: discord.Member,
         數量: app_commands.Range[int, 1, MAX_AMOUNT],
-        原因: str = None,
+        原因: str,
     ):
         if not interaction.guild:
             return
@@ -572,26 +473,34 @@ class PointsCog(commands.Cog):
             await interaction.response.send_message(f"❌ 不能調整機器人的餘額。", ephemeral=True)
             return
 
-        if 原因 and 原因.strip():
-            await self._execute_add_points(
-                interaction=interaction,
-                target=成員,
-                amount=數量,
-                reason=原因.strip(),
-                from_select=False,
-            )
+        clean_reason = 原因.strip()
+        try:
+            with get_conn() as conn:
+                ensure_points_tables(conn)
+                begin_write(conn)
+                before = get_balance(conn, interaction.guild.id, 成員.id)
+                after = change_points(
+                    conn,
+                    interaction.guild.id,
+                    成員.id,
+                    數量,
+                    clean_reason,
+                    interaction.user.id,
+                )
+                conn.commit()
+        except ValueError as e:
+            await interaction.response.send_message(f"❌ 加分失敗：{e}", ephemeral=True)
             return
 
-        pending = {
-            "operator_id": interaction.user.id,
-            "target": 成員,
-            "amount": 數量,
-        }
-        await interaction.response.send_message(
-            "請選擇加分原因：",
-            view=AddReasonView(self, pending),
-            ephemeral=True,
+        embed = _build_add_points_embed(
+            target_mention=成員.mention,
+            amount=數量,
+            before=before,
+            after=after,
+            reason=clean_reason,
+            handler_mention=interaction.user.mention,
         )
+        await interaction.response.send_message(embed=embed, ephemeral=False)
 
     @app_commands.command(name="扣積分", description="扣除成員積分並公開發送通知（管理員專用）")
     @app_commands.default_permissions(administrator=True)
@@ -880,3 +789,4 @@ class PointsCog(commands.Cog):
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(PointsCog(bot))
+

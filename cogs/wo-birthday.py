@@ -8,13 +8,17 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from database import DEFAULT_EMBED_COLOR, HK_TZ, get_conn, has_bot_admin_permission, is_bot_admin
 
-TICK_EMOJI = "<a:rivory_tick:1574809294598053929>"
-CROSS_EMOJI = "<a:rivory_cross:1574809561204916264>"
-WARN_EMOJI = "<a:b_warn:1577897441074610176>"
-QUESTION_EMOJI = "<a:b_question:1577897512201625671>"
+TICK_EMOJI = "<a:rivory_tick:1580161845518536824>"
+CROSS_EMOJI = "<a:rivory_cross:1580161520191672433>"
+WARN_EMOJI = "<a:warn:1580161540601151538>"
+LETTER_EMOJI = "<:letter:1583351241398820885>"
+ARROE_EMOJI = "<a:Double_headed_arrow:1580161597698084934>"
+BIN_EMOJI = "<:Bin:1583354336715612181>"
+CAKE_EMOJI = "<:Birthday_cake:1583361216204636262>"
+POPPER_EMOJI = "<a:party_popper:1583363944679215125>"
 WISHES_PER_PAGE = 10
 
-DEFAULT_BIRTHDAY_MSG = "🎂 祝 {user} 生日快樂！{wishes}"
+DEFAULT_BIRTHDAY_MSG = "{CAKE_EMOJI} 祝 {user} 生日快樂！{wishes}"
 DEFAULT_WISH_LINE = "願新的一歲平安順遂、心想事成！"
 
 TIMEZONE_ALIASES = {
@@ -142,11 +146,11 @@ def build_birthday_wishes_embed(guild_name: str, rows: list, page: int) -> tuple
 
     lines = []
     for wid, content, used, _, used_at in page_rows:
-        tag = f"✅ `[未使用]`" if not used else f"❌ `[已使用 · {used_at or ''}]`"
+        tag = f"{TICK_EMOJI} `[未使用]`" if not used else f"{CROSS_EMOJI} `[已使用 · {used_at or ''}]`"
         lines.append(f"**`#{wid}`** {tag}\n| {content}")
 
     embed = discord.Embed(
-        title=f"💌 {guild_name} - 生日祝福隨機庫",
+        title=f"{LETTER_EMOJI} {guild_name} - 生日祝福隨機庫",
         description="\n".join(lines),
         color=discord.Color.from_str(DEFAULT_EMBED_COLOR)
     )
@@ -220,7 +224,7 @@ class DeleteBirthdayWishSelect(discord.ui.Select):
             conn.execute("DELETE FROM birthday_wishes WHERE id = ? AND guild_id = ?", (wish_id, self.guild_id))
             conn.commit()
         await interaction.response.edit_message(
-            content=f"✅ 已刪除生日祝福 `#{wish_id}`：\n> {row[0]}",
+            content=f"{TICK_EMOJI} 已刪除生日祝福 `#{wish_id}`：\n> {row[0]}",
             view=None
         )
 
@@ -527,7 +531,7 @@ class BirthdayCog(commands.Cog):
         if 成員 and 成員.id != interaction.user.id:
             if not has_bot_admin_permission(interaction):
                 await interaction.response.send_message(
-                    f"❌ 只有管理員或團內管理員可以幫其他成員記錄生日。",
+                    f"{CROSS_EMOJI} 只有管理員或團內管理員可以幫其他成員記錄生日。",
                     ephemeral=True
                 )
                 return
@@ -535,7 +539,7 @@ class BirthdayCog(commands.Cog):
         parsed_date = normalize_mmdd(日期)
         if not parsed_date:
             await interaction.response.send_message(
-                f"❌ 日期格式不正確，請使用 `MM.DD` 格式（例如 `03.15` 或 `12.04`）。",
+                f"{WARN_EMOJI} 日期格式不正確，請使用 `MM.DD` 格式（例如 `03.15` 或 `12.04`）。",
                 ephemeral=True
             )
             return
@@ -551,7 +555,7 @@ class BirthdayCog(commands.Cog):
             resolved = resolve_timezone(時區)
             if not resolved:
                 await interaction.response.send_message(
-                    f"❌ 無效的時區 `{時區}`。請填寫如 `UTC+8`、`UTC+9`、`UTC-5`、`JST`、`EST` 或 `Asia/Tokyo`。",
+                    f"{CROSS_EMOJI} 無效的時區 `{時區}`。請填寫如 `UTC+8`、`UTC+9`、`UTC-5`、`JST`、`EST` 或 `Asia/Tokyo`。",
                     ephemeral=True
                 )
                 return
@@ -573,7 +577,7 @@ class BirthdayCog(commands.Cog):
         local_time_str = datetime.datetime.now(tz_obj).strftime("%Y/%m/%d %H:%M")
 
         embed = discord.Embed(
-            title=f"✅ 生日與專屬時區已記錄",
+            title=f"{TICK_EMOJI} 生日與專屬時區已記錄",
             color=discord.Color.from_str(DEFAULT_EMBED_COLOR)
         )
         embed.add_field(name="成員", value=target_member.mention, inline=True)
@@ -608,10 +612,10 @@ class BirthdayCog(commands.Cog):
         tz_obj, tz_label = get_tz_for_user(tz_raw)
         now_local = datetime.datetime.now(tz_obj)
         diff_days = days_until_next_birthday(b_date, tz_obj)
-        countdown_text = "🎉 今天生日！" if diff_days == 0 else f"還有 `{diff_days}` 天"
+        countdown_text = "{POPPER_EMOJI} 今天生日！" if diff_days == 0 else f"還有 `{diff_days}` 天"
 
         embed = discord.Embed(
-            title="🎂 生日記錄查詢",
+            title="{CAKE_EMOJI} 生日記錄查詢",
             color=discord.Color.from_str(DEFAULT_EMBED_COLOR)
         )
         embed.add_field(name="成員", value=target.mention, inline=True)
@@ -648,7 +652,7 @@ class BirthdayCog(commands.Cog):
             member = interaction.guild.get_member(uid)
             disp = member.mention if member else f"<@{uid}>"
             if diff_days == 0:
-                status_tag = "🎂 **今天生日！**"
+                status_tag = "{CAKE_EMOJI} **今天生日！**"
             elif diff_days == 1:
                 status_tag = "明天（`1` 天後）"
             else:
@@ -656,7 +660,7 @@ class BirthdayCog(commands.Cog):
             lines.append(f"• `{norm_bday}` — {disp}（{status_tag} · 時區：`{tz_label}`）")
 
         embed = discord.Embed(
-            title=f"🎉 {interaction.guild.name} ",
+            title=f"{POPPER_EMOJI} {interaction.guild.name} ",
             description="\n".join(lines),
             color=discord.Color.from_str(DEFAULT_EMBED_COLOR)
         )
@@ -673,14 +677,14 @@ class BirthdayCog(commands.Cog):
             self._ensure_schema()
             if 身分組 is None:
                 conn.execute("DELETE FROM birthday_roles WHERE guild_id = ?", (interaction.guild.id,))
-                msg = f"✅ 已取消生日身分組設定。"
+                msg = f"{TICK_EMOJI} 已取消生日身分組設定。"
             else:
                 conn.execute("""
                     INSERT INTO birthday_roles (guild_id, role_id)
                     VALUES (?, ?)
                     ON CONFLICT(guild_id) DO UPDATE SET role_id = excluded.role_id
                 """, (interaction.guild.id, 身分組.id))
-                msg = f"✅ 已設定生日身分組為 {身分組.mention}。"
+                msg = f"{TICK_EMOJI} 已設定生日身分組為 {身分組.mention}。"
             conn.commit()
         await interaction.response.send_message(msg, ephemeral=True)
 
@@ -699,7 +703,7 @@ class BirthdayCog(commands.Cog):
             """, (interaction.guild.id, 訊息內容.strip()))
             conn.commit()
         await interaction.response.send_message(
-            f"✅ 已更新生日通知文案（可使用 `{{wishes}}` 代入隨機庫祝福、`{{user}}` 提及壽星、`{{name}}` 顯示名稱、`{{date}}` 日期）。",
+            f"{TICK_EMOJI} 已更新生日通知文案（可使用 `{{wishes}}` 代入隨機庫祝福、`{{user}}` 提及壽星、`{{name}}` 顯示名稱、`{{date}}` 日期）。",
             ephemeral=True
         )
 
@@ -718,7 +722,7 @@ class BirthdayCog(commands.Cog):
             """, (interaction.guild.id, 頻道.id, interaction.guild.id, DEFAULT_BIRTHDAY_MSG))
             conn.commit()
 
-        await interaction.response.send_message(f"✅ 已設定生日通知頻道為 {頻道.mention}。", ephemeral=True)
+        await interaction.response.send_message(f"{TICK_EMOJI} 已設定生日通知頻道為 {頻道.mention}。", ephemeral=True)
         self.bot.loop.create_task(self._run_birthday_broadcast())
 
     @app_commands.command(name="測試生日通知", description="發送一則測試生日通知預覽（不消耗隨機庫祝福次數，管理員專用）")
@@ -758,7 +762,7 @@ class BirthdayCog(commands.Cog):
 
         if target_ch is None:
             await interaction.response.send_message(
-                f"❌ 找不到可用的文字頻道發送測試訊息。",
+                f"{CROSS_EMOJI} 找不到可用的文字頻道發送測試訊息。",
                 ephemeral=True
             )
             return
@@ -771,13 +775,13 @@ class BirthdayCog(commands.Cog):
             await target_ch.send(preview_text)
         except (discord.Forbidden, discord.HTTPException) as e:
             await interaction.response.send_message(
-                f"❌ 無法在 {target_ch.mention} 發送測試通知：`{e}`",
+                f"{CROSS_EMOJI} 無法在 {target_ch.mention} 發送測試通知：`{e}`",
                 ephemeral=True
             )
             return
 
         await interaction.response.send_message(
-            f"✅ 已將測試生日通知發送至 {target_ch.mention}（本次測試未消耗隨機庫祝福次數）。",
+            f"{TICK_EMOJI} 已將測試生日通知發送至 {target_ch.mention}（本次測試未消耗隨機庫祝福次數）。",
             ephemeral=True
         )
 
@@ -789,7 +793,7 @@ class BirthdayCog(commands.Cog):
             return
         items = [p.strip() for p in 祝福內容.split("|||") if p.strip()]
         if not items:
-            await interaction.response.send_message(f"❌ 祝福內容不能為空。", ephemeral=True)
+            await interaction.response.send_message(f"{CROSS_EMOJI} 祝福內容不能為空。", ephemeral=True)
             return
 
         with get_conn() as conn:
@@ -807,7 +811,7 @@ class BirthdayCog(commands.Cog):
 
         preview = "\n".join(f"• {w}" for w in items[:15])
         embed = discord.Embed(
-            title=f"✅ 已新增 {len(items)} 條生日祝福至隨機庫",
+            title=f"{TICK_EMOJI} 已新增 {len(items)} 條生日祝福至隨機庫",
             description=preview[:2000],
             color=discord.Color.from_str(DEFAULT_EMBED_COLOR)
         )
@@ -886,7 +890,7 @@ class BirthdayCog(commands.Cog):
             ).fetchone()
             if not row:
                 await interaction.response.send_message(
-                    f"❌ 找不到對應的生日祝福，請從搜尋選單中點選要刪除的項目。",
+                    f"{CROSS_EMOJI} 找不到對應的生日祝福，請從搜尋選單中點選要刪除的項目。",
                     ephemeral=True,
                 )
                 return
@@ -899,7 +903,7 @@ class BirthdayCog(commands.Cog):
         preview = content if len(content) <= 200 else content[:197] + "..."
         nl = chr(10)
         await interaction.response.send_message(
-            f"✅ 已從隨機庫刪除生日祝福（編號 **`#{wid}`**）：{nl}> {preview}",
+            f"{TICK_EMOJI} 已從隨機庫刪除生日祝福（編號 **`#{wid}`**）：{nl}> {preview}",
             ephemeral=True,
         )
 
@@ -907,7 +911,7 @@ class BirthdayCog(commands.Cog):
     @app_commands.describe(操作="選擇將已使用的祝福恢復為未使用，或清空整個隨機庫")
     @app_commands.choices(操作=[
         app_commands.Choice(name="🔄 恢復所有「已使用」祝福為未使用（重新參與抽選）", value="restore_used"),
-        app_commands.Choice(name="🗑️ 清空全部生日祝福隨機庫", value="clear_all")
+        app_commands.Choice(name="{BIN_EMOJI} 清空全部生日祝福隨機庫", value="clear_all")
     ])
     @is_bot_admin()
     async def reset_birthday_wishes(self, interaction: discord.Interaction, 操作: app_commands.Choice[str]):
@@ -920,7 +924,7 @@ class BirthdayCog(commands.Cog):
                     (interaction.guild.id,)
                 )
                 conn.commit()
-                msg = f"✅ 已將庫內共 **`{cur.rowcount}`** 條生日祝福恢復為「未使用」狀態。"
+                msg = f"{TICK_EMOJI} 已將庫內共 **`{cur.rowcount}`** 條生日祝福恢復為「未使用」狀態。"
             else:
                 cur = conn.execute(
                     "DELETE FROM birthday_wishes WHERE guild_id = ?",

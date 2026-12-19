@@ -6,8 +6,8 @@ from discord import app_commands
 from discord.ext import commands
 from database import DEFAULT_EMBED_COLOR
 
-TICK_EMOJI = "<a:rivory_tick:1574809294598053929>"
-CROSS_EMOJI = "<a:rivory_cross:1574809561204916264>"
+TICK_EMOJI = "<a:rivory_tick:1580161845518536824>"
+CROSS_EMOJI = "<a:rivory_cross:1580161520191672433>"
 
 _ALLOWED_OPERATORS = {
     ast.Add: operator.add,
@@ -113,7 +113,7 @@ class CalculatorCog(commands.Cog):
             raw_expr = f"{_format_number(第一個數字).replace(',', '')} {符號.value} {_format_number(第二個數字).replace(',', '')}"
         else:
             await interaction.response.send_message(
-                f"❌ 請輸入「`算式`」（例如 `12 + 34 * 2`），或完整填寫「`第一個數字` + `符號` + `第二個數字`」。",
+                f"{CROSS_EMOJI} 請輸入「`算式`」（例如 `12 + 34 * 2`），或完整填寫「`第一個數字` + `符號` + `第二個數字`」。",
                 ephemeral=True,
             )
             return
@@ -121,10 +121,10 @@ class CalculatorCog(commands.Cog):
         try:
             result = _safe_eval_expr(raw_expr)
         except ZeroDivisionError:
-            await interaction.response.send_message(f"❌ 計算錯誤：除數不能為 `0`。", ephemeral=True)
+            await interaction.response.send_message(f"{CROSS_EMOJI} 計算錯誤：除數不能為 `0`。", ephemeral=True)
             return
         except (ValueError, OverflowError) as e:
-            await interaction.response.send_message(f"❌ 計算錯誤：{e}", ephemeral=True)
+            await interaction.response.send_message(f"{CROSS_EMOJI} 計算錯誤：{e}", ephemeral=True)
             return
 
         display_expr = raw_expr.replace("*", "×").replace("/", "÷")

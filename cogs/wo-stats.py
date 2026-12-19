@@ -1,15 +1,37 @@
+import time
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 from database import DEFAULT_EMBED_COLOR, get_conn, is_bot_admin
 
 
-class GamesCog(commands.Cog):
+class StatsCog(commands.Cog):
+    # Discord 對同一個頻道改名大約限每 10 分鐘 2 次，超過會被限速、整個迴圈卡在那裡等。
+    # 所以同一個頻道 5 分鐘內最多改一次；沒改到的，下一輪（5 分鐘一輪）會補上。
+    COUNTER_EDIT_GAP = 300
+
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+
+    async def cog_load(self):
         with get_conn() as conn:
             self._ensure_counter_table(conn)
             conn.commit()
+        if not self.member_counter_task.is_running():
+            self.member_counter_task.start()
+
+    async def cog_unload(self):
+        if self.member_counter_task.is_running():
+            self.member_counter_task.cancel()
+
+    @tasks.loop(minutes=5)
+    async def member_counter_task(self):
+        for guild in self.bot.guilds:
+            await self._sync_member_counters(guild)
+
+    @member_counter_task.before_loop
+    async def before_member_counter_task(self):
+        await self.bot.wait_until_ready()
 
     @staticmethod
     def _ensure_counter_table(conn):
@@ -45,7 +67,7 @@ class GamesCog(commands.Cog):
             ch_c = next((c for c in legacy_cols if "channel" in c.lower()), None)
             tpl_c = next((c for c in legacy_cols if "template" in c.lower() or "name" in c.lower()), None)
             if ch_c:
-                tpl_expr = f"COALESCE({tpl_c}, '👥・全體成員 {{count}} 位')" if tpl_c else "'👥・全體成員 {count} 位'"
+                tpl_expr = f"COALESCE({tpl_c}, '全體成員 {{count}} 位')" if tpl_c else "'全體成員 {count} 位'"
                 conn.execute(
                     f"""
                     INSERT OR IGNORE INTO member_counter_settings (guild_id, stat_type, channel_id, name_template, enabled)
@@ -93,9 +115,14 @@ class GamesCog(commands.Cog):
             if ch is None:
                 continue
             val = self._calc_counter_value(guild, stype)
-            fmt = (tpl or "👥・全體成員 {count} 位").strip()
+            fmt = (tpl or "全體成員 {count} 位").strip()
             new_name = (fmt.replace("{count}", str(val)) if "{count}" in fmt else f"{fmt} {val}")[:100]
             if ch.name != new_name:
+                last_edits = self.__dict__.setdefault("_counter_last_edit", {})
+                now_ts = time.monotonic()
+                if now_ts - last_edits.get(ch.id, -1e9) < self.COUNTER_EDIT_GAP:
+                    continue
+                last_edits[ch.id] = now_ts
                 try:
                     await ch.edit(name=new_name, reason="自動同步伺服器人數與機器人統計")
                 except (discord.Forbidden, discord.HTTPException):
@@ -115,7 +142,7 @@ class GamesCog(commands.Cog):
     @app_commands.describe(
         統計類型="選擇要統計全體成員、真人成員或機器人數量",
         頻道="要顯示統計數字的語音或文字頻道",
-        名稱格式="頻道名稱格式，使用 {count} 代表數字（例如：🤖・機械 {count} 位）",
+        名稱格式="頻道名稱格式，使用 {count} 代表數字（例如：機械 {count} 位）",
         啟用="是否啟用此統計頻道（選 False 可停用）",
     )
     @app_commands.choices(
@@ -138,9 +165,9 @@ class GamesCog(commands.Cog):
             return
         stype = 統計類型.value
         default_tpls = {
-            "all": "👥・全體成員 {count} 位",
-            "humans": "🙋・真人成員 {count} 位",
-            "bots": "🤖・機械 {count} 位",
+            "all": "全體成員 {count} 位",
+            "humans": "真人成員 {count} 位",
+            "bots": "機械成員 {count} 位",
         }
         tpl = (名稱格式 or default_tpls[stype]).strip()
         if "{count}" not in tpl:
@@ -182,4 +209,4 @@ class GamesCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot):
-    await bot.add_cog(GamesCog(bot))
+    await bot.add_cog(StatsCog(bot))

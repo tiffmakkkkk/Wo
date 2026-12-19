@@ -1,9 +1,22 @@
 import json
+import re
+from pathlib import Path
+from typing import Optional
+
 import discord
 from discord import app_commands
 from discord.ext import commands
-from database import DEFAULT_EMBED_COLOR, get_conn, is_bot_admin, parse_hex_color
+from database import DEFAULT_EMBED_COLOR, get_conn, is_bot_admin, now_hk_str, parse_hex_color
 
+TICK_EMOJI = "<a:rivory_tick:1580161845518536824>"
+CROSS_EMOJI = "<a:rivory_cross:1580161520191672433>"
+WARN_EMOJI = "<a:warn:1580161540601151538>"
+LETTER_EMOJI = "<:letter:1583351241398820885>"
+ARROE_EMOJI = "<a:Double_headed_arrow:1580161597698084934>"
+BIN_EMOJI = "<:Bin:1583354336715612181>"
+CAKE_EMOJI = "<:Birthday_cake:1583361216204636262>"
+POPPER_EMOJI = "<a:party_popper:1583363944679215125>"
+MELODY_EMOJI = "<:Melody:1583370088243798139>"
 
 def get_panel_data(panel_name: str):
     with get_conn() as conn:
@@ -22,6 +35,74 @@ def get_panel_data(panel_name: str):
                 "color": row[4] or DEFAULT_EMBED_COLOR
             }
     return None
+
+
+# 11 月初用舊版機器人發的面板，選單的 custom_id 是固定的 persistent_select_menu（沒有帶面板名稱）；
+# 現在的程式只認 panel_select:<面板名稱>，所以那些舊面板一點就是「該應用程式未及時回應」。
+# 這裡讓機器人也接得住舊面板，並在第一次被點時把它換成新版選單，不必刪掉重發。
+LEGACY_SELECT_ID = "persistent_select_menu"
+
+
+def find_legacy_panel(labels: list) -> Optional[str]:
+    """舊面板沒有記是哪個面板，用選單上的選項標籤找回來：選項重疊最多的那個面板。
+    至少要有一半的標籤對得上才算，避免只因為一兩個同名選項就認錯面板。"""
+    with get_conn() as conn:
+        rows = conn.execute("SELECT panel_name, options FROM panels").fetchall()
+    label_set = set(labels)
+    best, best_score = None, 0
+    for panel_name, opts_json in rows:
+        try:
+            opts = json.loads(opts_json) if opts_json else []
+        except (TypeError, ValueError):
+            continue
+        score = len({o.get("label") for o in opts} & label_set)
+        if score > best_score:
+            best, best_score = panel_name, score
+    if best is None or best_score * 2 < len(label_set):
+        return None
+    return best
+
+
+# 一次性的面板內容更新：(記號, 面板名稱, panel_updates/ 底下的內容檔)。
+# 2026-12-08：地圖換成〈地圖身份圖鑑〉討論串裡的最新版（12-07 定稿，各頻道連結都對過還在）。
+# 每個記號只做一次（記在 panel_migrations），之後用 /建立面板 改的內容不會被蓋回去。
+PANEL_UPDATES_DIR = Path(__file__).resolve().parent.parent / "panel_updates"
+ONE_TIME_PANEL_UPDATES = [
+    ("20261208_map_latest", "map", "map_20261208.json"),
+]
+
+
+def apply_one_time_panel_updates(conn) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS panel_migrations (name TEXT PRIMARY KEY, applied_at TEXT)")
+    for key, panel_name, filename in ONE_TIME_PANEL_UPDATES:
+        if conn.execute("SELECT 1 FROM panel_migrations WHERE name = ?", (key,)).fetchone():
+            continue
+        try:
+            content = json.loads((PANEL_UPDATES_DIR / filename).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            # 不記號，修好內容檔之後下次重啟會再試
+            print(f"[面板] 讀不到更新內容 {filename}，這次先跳過：{e}")
+            continue
+        rows = conn.execute("SELECT user_id, options FROM panels WHERE panel_name = ?", (panel_name,)).fetchall()
+        for user_id, opts_json in rows:
+            try:
+                opts = json.loads(opts_json) if opts_json else []
+            except (TypeError, ValueError):
+                continue
+            existing = {o.get("label"): o for o in opts}
+            # 照內容檔的順序換內容；內容檔沒有、但資料庫裡有的選項保留在最後
+            updated = []
+            for label, response in content.items():
+                option = dict(existing.get(label) or {"label": label, "desc": f"查看 {label}"})
+                option["response"] = response
+                updated.append(option)
+            updated += [o for o in opts if o.get("label") not in content]
+            conn.execute(
+                "UPDATE panels SET options = ? WHERE user_id = ? AND panel_name = ?",
+                (json.dumps(updated, ensure_ascii=False), user_id, panel_name)
+            )
+            print(f"[面板] 已把面板【{panel_name}】換成最新內容（{filename}，{len(updated)} 格，一次性）")
+        conn.execute("INSERT INTO panel_migrations (name, applied_at) VALUES (?, ?)", (key, now_hk_str()))
 
 
 def save_panel_data(user_id: int, panel_name: str, data: dict):
@@ -51,6 +132,70 @@ def save_reaction_role(message_id: str, emoji: str, role_id: int):
             VALUES (?, ?, ?)
         """, (message_id, emoji, role_id))
         conn.commit()
+
+
+MAX_CLAIM_ROLES = 5  # 一個反應最多綁幾個身份組（/領取身份 的選項數）
+
+
+def ensure_multi_reaction_table(conn) -> None:
+    # 一個反應對多個身份組。表名與欄位沿用 multi_reaction_roles（之前那版建過），已經存進去的綁定照樣讀得到。
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS multi_reaction_roles (
+            message_id TEXT NOT NULL,
+            emoji TEXT NOT NULL,
+            guild_id INTEGER NOT NULL,
+            role_ids_json TEXT NOT NULL,
+            PRIMARY KEY (message_id, emoji)
+        )
+    """)
+
+
+def emoji_key(emoji: str) -> str:
+    """比對用的表情符號：自訂表情比 ID（表情改名也對得上），一般表情去掉 U+FE0F（❤ 跟 ❤️ 當成同一個）。"""
+    text = str(emoji).strip()
+    match = re.fullmatch(r"<a?:\w+:(\d+)>", text)
+    if match:
+        return match.group(1)
+    return text.replace("\ufe0f", "")
+
+
+def save_claim_roles(message_id: str, emoji: str, guild_id: int, role_ids: list[int]):
+    """存一組「訊息＋表情 → 多個身份組」。同一則訊息同一個表情只留一組：新舊兩張表裡對得上的先刪掉再寫。"""
+    key = emoji_key(emoji)
+    with get_conn() as conn:
+        ensure_multi_reaction_table(conn)
+        for table in ("multi_reaction_roles", "reaction_roles"):
+            rows = conn.execute(f"SELECT emoji FROM {table} WHERE message_id = ?", (message_id,)).fetchall()
+            for (saved,) in rows:
+                if emoji_key(saved) == key:
+                    conn.execute(f"DELETE FROM {table} WHERE message_id = ? AND emoji = ?", (message_id, saved))
+        conn.execute("""
+            INSERT OR REPLACE INTO multi_reaction_roles (message_id, emoji, guild_id, role_ids_json)
+            VALUES (?, ?, ?, ?)
+        """, (message_id, str(emoji).strip(), guild_id, json.dumps(role_ids)))
+        conn.commit()
+
+
+def get_claim_role_ids(message_id: str, emoji: str) -> list[int]:
+    """點這個反應要給哪些身份組。先找多身份組的綁定；沒有再找舊的單一綁定（以前用 /領取身份 設好的照常能用）。"""
+    key = emoji_key(emoji)
+    text = str(emoji)
+    with get_conn() as conn:
+        ensure_multi_reaction_table(conn)
+        rows = conn.execute(
+            "SELECT emoji, role_ids_json FROM multi_reaction_roles WHERE message_id = ?", (message_id,)
+        ).fetchall()
+    for saved, ids_json in rows:
+        if emoji_key(saved) == key:
+            try:
+                return [int(rid) for rid in json.loads(ids_json)]
+            except (TypeError, ValueError):
+                return []
+    for saved, role_id in get_reaction_role_mapping(message_id).items():
+        # 舊綁定沿用原本的比對方式，再多認一種：去掉 U+FE0F 後相同
+        if saved == text or saved in text or emoji_key(saved) == key:
+            return [role_id]
+    return []
 
 
 class PublicSelectMenu(discord.ui.Select):
@@ -301,6 +446,7 @@ class PanelCog(commands.Cog):
 
     async def cog_load(self):
         with get_conn() as conn:
+            apply_one_time_panel_updates(conn)
             cursor = conn.cursor()
             cursor.execute("SELECT panel_name, title, description, placeholder, options, color FROM panels")
             for panel_name, title, desc, ph, opts, color in cursor.fetchall():
@@ -312,40 +458,85 @@ class PanelCog(commands.Cog):
                     "color": color or DEFAULT_EMBED_COLOR
                 }
                 self.bot.add_view(PublicPanelView(data, is_preview=False, panel_name=panel_name))
+            ensure_multi_reaction_table(conn)
+            conn.commit()
+
+    @commands.Cog.listener()
+    async def on_interaction(self, interaction: discord.Interaction):
+        """接住舊面板的選單（custom_id＝persistent_select_menu），新面板照原本的方式處理。"""
+        if interaction.type != discord.InteractionType.component:
+            return
+        data = interaction.data or {}
+        if data.get("custom_id") != LEGACY_SELECT_ID or interaction.response.is_done():
+            return
+        values = data.get("values") or []
+        labels, chosen = [], None
+        for row in (interaction.message.components if interaction.message else []):
+            for item in getattr(row, "children", []):
+                if getattr(item, "custom_id", None) != LEGACY_SELECT_ID:
+                    continue
+                for opt in getattr(item, "options", []):
+                    labels.append(opt.label)
+                    if values and opt.value == values[0]:
+                        chosen = opt.label
+        panel_name = find_legacy_panel(labels) if labels else None
+        data = get_panel_data(panel_name) if panel_name else None
+        response = None
+        if data and chosen:
+            response = next((o.get("response") for o in data.get("options", []) if o.get("label") == chosen), None)
+        if not data:
+            response = "{WARN_EMOJI} 找不到這個面板的內容，請管理員用 /建立面板 重新發送一次。"
+        elif not response:
+            response = "{WARN_EMOJI} 這個選項已經拿掉了，選單剛更新，請再選一次。"
+        try:
+            await interaction.response.send_message(content=response, ephemeral=True)
+        except discord.HTTPException as e:
+            # 這次會查那麼久就是因為失敗不出聲，所以這裡一定要留一行
+            print(f"[舊面板] 回覆失敗：面板={panel_name} 選項={chosen} 錯誤={e}")
+
+        # 第一次被點就把舊選單換成資料庫裡的新版選單（panel_select:<面板名稱>），
+        # 之後用 /建立面板 改選項或刪選項，這則訊息也會跟著變
+        if data and data.get("options") and interaction.message:
+            try:
+                await interaction.message.edit(view=PublicPanelView(data, is_preview=False, panel_name=panel_name))
+                print(f"[舊面板] 已把訊息 {interaction.message.id} 換成新版選單（面板={panel_name}）")
+            except discord.HTTPException as e:
+                print(f"[舊面板] 換新版選單失敗：訊息={interaction.message.id} 面板={panel_name} 錯誤={e}")
 
     async def _handle_reaction_role(self, payload: discord.RawReactionActionEvent, add: bool):
-        if payload.member and payload.member.bot:
+        if not payload.guild_id or (payload.member and payload.member.bot):
             return
-        role_mapping = get_reaction_role_mapping(str(payload.message_id))
-        if not role_mapping:
-            return
-
-        emoji_str = str(payload.emoji)
-        target_role_id = next(
-            (r_id for saved_emoji, r_id in role_mapping.items() if saved_emoji == emoji_str or saved_emoji in emoji_str),
-            None
-        )
-        if not target_role_id:
+        role_ids = get_claim_role_ids(str(payload.message_id), str(payload.emoji))
+        if not role_ids:
             return
 
         guild = self.bot.get_guild(payload.guild_id)
         if not guild:
             return
-        role = guild.get_role(target_role_id)
-        member = guild.get_member(payload.user_id)
+        member = payload.member or guild.get_member(payload.user_id)
         if not member:
             try:
                 member = await guild.fetch_member(payload.user_id)
             except discord.HTTPException:
                 return
-        if role and member:
-            try:
-                if add:
-                    await member.add_roles(role)
-                else:
-                    await member.remove_roles(role)
-            except discord.Forbidden:
-                pass
+        if member.bot:
+            return
+
+        # 只動機器人給得了的身份組；點了就補上還沒有的，取消就收回身上有的
+        roles = [role for role in (guild.get_role(rid) for rid in role_ids) if role and role.is_assignable()]
+        if add:
+            roles = [role for role in roles if role not in member.roles]
+        else:
+            roles = [role for role in roles if role in member.roles]
+        if not roles:
+            return
+        try:
+            if add:
+                await member.add_roles(*roles, reason="領取身份：點了反應")
+            else:
+                await member.remove_roles(*roles, reason="領取身份：取消反應")
+        except discord.HTTPException as e:
+            print(f"[領取身份] {'給' if add else '收回'}身份組失敗（訊息 {payload.message_id}）：{e}")
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent):
@@ -362,9 +553,9 @@ class PanelCog(commands.Cog):
         data = get_panel_data(面板名稱)
         if not data:
             data = {
-                "title": f"伺服器公告面板 - {面板名稱}",
-                "desc": "這裡沒有多餘的喧囂，只有潮汐與陪伴。\n在此期間請循規而行。",
-                "placeholder": "請選擇你要查看的區域...",
+                "title": f"面板 - {面板名稱}",
+                "desc": "-\n。",
+                "placeholder": "-",
                 "options": [{"label": "規則說明", "response": "這是預設的規則詳細內容...", "desc": "查看規則"}],
                 "color": DEFAULT_EMBED_COLOR
             }
@@ -382,29 +573,69 @@ class PanelCog(commands.Cog):
             view=view
         )
 
-    @app_commands.command(name="領取身份", description="設定訊息表情符號與身份組的自動領取綁定（團內管理員／管理員專用）")
+    @app_commands.command(name="領取身份", description="設定訊息反應與身份組的自動領取綁定，一個反應最多 5 個身份組（團內管理員／管理員專用）")
     @app_commands.describe(
         訊息編號="請輸入或貼上目標訊息的 ID",
         表情符號="請輸入想要的表情符號（例如 🎮 或自訂表情）",
-        身份組="請選擇要綁定的身份組"
+        身份組="點這個反應會拿到的身份組",
+        身份組2="（選填）同一個反應一起給的身份組",
+        身份組3="（選填）同一個反應一起給的身份組",
+        身份組4="（選填）同一個反應一起給的身份組",
+        身份組5="（選填）同一個反應一起給的身份組",
     )
     @is_bot_admin()
-    async def claim_role(self, interaction: discord.Interaction, 訊息編號: str, 表情符號: str, 身份組: discord.Role):
+    async def claim_role(
+        self,
+        interaction: discord.Interaction,
+        訊息編號: str,
+        表情符號: str,
+        身份組: discord.Role,
+        身份組2: Optional[discord.Role] = None,
+        身份組3: Optional[discord.Role] = None,
+        身份組4: Optional[discord.Role] = None,
+        身份組5: Optional[discord.Role] = None,
+    ):
         str_msg_id = 訊息編號.strip()
-        save_reaction_role(str_msg_id, 表情符號, 身份組.id)
+        emoji_str = 表情符號.strip()
+        if not str_msg_id.isdigit():
+            await interaction.response.send_message("{WARN_EMOJI} 訊息編號要是一串數字（對訊息按右鍵 →「複製訊息 ID」）。", ephemeral=True)
+            return
+
+        roles: list[discord.Role] = []
+        for role in (身份組, 身份組2, 身份組3, 身份組4, 身份組5):
+            if role and role not in roles:
+                roles.append(role)
+        unusable = [role for role in roles if role.is_default() or role.managed]
+        if unusable:
+            await interaction.response.send_message(
+                f"{WARN_EMOJI} 這幾個身份組不能拿來領取：{'、'.join(role.mention for role in unusable)}"
+                "（@everyone、機器人或整合服務自帶的身份組沒辦法手動發）。",
+                ephemeral=True
+            )
+            return
+
+        save_claim_roles(str_msg_id, emoji_str, interaction.guild_id, [role.id for role in roles])
+        role_mentions = "、".join(role.mention for role in roles)
+        too_high = [role for role in roles if not role.is_assignable()]
+        note = ""
+        if too_high:
+            note = (f"\n{WARN_EMOJI} {'、'.join(role.mention for role in too_high)} 排在機器人的身份組上面，現在還發不出去；"
+                    "到「伺服器設定 → 身份組」把機器人的身份組拖到它們上面就好。")
 
         try:
             msg = await interaction.channel.fetch_message(int(str_msg_id))
-            await msg.add_reaction(表情符號)
+            await msg.add_reaction(emoji_str)
         except Exception:
             await interaction.response.send_message(
-                "⚠️ 綁定成功！但機器人無法在該訊息上自動添加符號（可能訊息不在這個頻道或權限不足），請手動去補上符號。",
+                "{WARN_EMOJI} 綁定成功！但機器人無法在該訊息上自動添加符號（可能訊息不在這個頻道或權限不足），請手動去補上符號。"
+                f"\n點 `{emoji_str}` 會拿到：{role_mentions}{note}",
                 ephemeral=True
             )
             return
 
         await interaction.response.send_message(
-            f"<a:rivory_tick:1574809294598053929> 設定成功！成員只要在訊息 `{str_msg_id}` 點擊 `{表情符號}`，即可自動獲得 {身份組.mention} 身份組。",
+            f"<a:rivory_tick:1574809294598053929> 設定成功！成員只要在訊息 `{str_msg_id}` 點擊 `{emoji_str}`，即可一次獲得：{role_mentions}。"
+            f"\n同一則訊息、同一個表情再設定一次，會整組換成新的。{note}",
             ephemeral=True
         )
 

@@ -1,7 +1,81 @@
 import asyncio
 import datetime
 import json
+import re
 import discord
+
+
+def _ch_perm_label(attr: str) -> str:
+    return {'view_channel': '檢視頻道', 'manage_channels': '管理頻道', 'manage_roles': '管理權限／身份組', 'manage_webhooks': '管理 Webhook', 'create_instant_invite': '建立邀請', 'send_messages': '發送訊息', 'send_messages_in_threads': '在討論串中發送訊息', 'create_public_threads': '建立公開討論串', 'create_private_threads': '建立私人討論串', 'embed_links': '嵌入連結', 'attach_files': '附加檔案', 'add_reactions': '新增反應', 'use_external_emojis': '使用外部表情符號', 'use_external_stickers': '使用外部貼圖', 'mention_everyone': '提及 @everyone、@here 與所有身份組', 'manage_messages': '管理訊息', 'manage_threads': '管理討論串', 'read_message_history': '查看訊息歷史', 'send_tts_messages': '發送文字轉語音訊息', 'send_voice_messages': '發送語音訊息', 'use_application_commands': '使用應用程式指令', 'connect': '連線', 'speak': '說話', 'stream': '視訊', 'use_voice_activity': '使用語音動態', 'priority_speaker': '優先發言者', 'mute_members': '將成員靜音', 'deafen_members': '拒聽成員', 'move_members': '移動成員', 'use_soundboard': '使用音效板', 'use_external_sounds': '使用外部音效', 'send_polls': '建立投票', 'view_guild_insights': '檢視伺服器深入分析', 'view_audit_log': '檢視審核日誌', 'moderate_members': '逾時成員', 'use_embedded_activities': '使用活動', 'create_events': '建立活動', 'manage_events': '管理活動', 'create_expressions': '建立表情符號', 'manage_expressions': '管理表情符號', 'use_external_apps': '使用外部應用程式', 'request_to_speak': '請求發言'}.get(attr, attr.replace("_", " "))
+
+def _ch_target_label(target) -> str:
+    if hasattr(target, "mention"):
+        return f"{target.mention} (`{target.id}`)"
+    return f"`{target}`"
+
+def _ch_create_ow_lines(overwrites: dict) -> list[str]:
+    lines = []
+    for target, ow in (overwrites or {}).items():
+        if not hasattr(ow, "pair"):
+            continue
+        allow, deny = ow.pair()
+        a_list = [_ch_perm_label(k) for k, v in allow if v]
+        d_list = [_ch_perm_label(k) for k, v in deny if v]
+        parts = []
+        if a_list:
+            parts.append("允許：" + "、".join(a_list))
+        if d_list:
+            parts.append("拒絕：" + "、".join(d_list))
+        if parts:
+            lines.append(f"• {_ch_target_label(target)} → {' ｜ '.join(parts)}")
+    return lines
+
+def _ch_diff_ow_lines(before_ow: dict, after_ow: dict) -> list[str]:
+    b_map = before_ow or {}
+    a_map = after_ow or {}
+    changes = []
+    all_targets = list(dict.fromkeys(list(b_map.keys()) + list(a_map.keys())))
+    for target in all_targets:
+        b_ow = b_map.get(target)
+        a_ow = a_map.get(target)
+        label = _ch_target_label(target)
+
+        if b_ow is None and a_ow is not None and hasattr(a_ow, "pair"):
+            allow, deny = a_ow.pair()
+            a_list = [_ch_perm_label(k) for k, v in allow if v]
+            d_list = [_ch_perm_label(k) for k, v in deny if v]
+            desc = []
+            if a_list:
+                desc.append("允許 " + "、".join(a_list))
+            if d_list:
+                desc.append("拒絕 " + "、".join(d_list))
+            changes.append(f"• **新增覆寫** {label}" + (f"（{'；'.join(desc)}）" if desc else "（重設為預設）"))
+            continue
+
+        if b_ow is not None and a_ow is None:
+            changes.append(f"• **移除覆寫** {label}")
+            continue
+
+        if b_ow is not None and a_ow is not None and hasattr(b_ow, "pair") and hasattr(a_ow, "pair"):
+            b_allow, b_deny = b_ow.pair()
+            a_allow, a_deny = a_ow.pair()
+            diffs = []
+            for attr, val in a_allow:
+                was = bool(getattr(b_allow, attr, False))
+                if val and not was:
+                    diffs.append(f"`+{_ch_perm_label(attr)}`（允許）")
+                elif not val and was:
+                    diffs.append(f"`~{_ch_perm_label(attr)}`（取消允許）")
+            for attr, val in a_deny:
+                was = bool(getattr(b_deny, attr, False))
+                if val and not was:
+                    diffs.append(f"`-{_ch_perm_label(attr)}`（拒絕）")
+                elif not val and was:
+                    diffs.append(f"`~{_ch_perm_label(attr)}`（取消拒絕）")
+            if diffs:
+                changes.append(f"• **權限變更** {label}：\n" + "\n".join(f"  ↳ {d}" for d in diffs))
+    return changes
+
 from discord import app_commands
 from discord.ext import commands
 from database import DEFAULT_EMBED_COLOR, HK_TZ, get_conn, is_bot_admin, now_hk_str
@@ -51,75 +125,6 @@ async def fetch_audit_moderator(guild: discord.Guild, action: discord.AuditLogAc
 
     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
         return None
-
-
-async def _emit_full_channel_update(cog, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
-    changes = []
-    if getattr(before, "name", None) != getattr(after, "name", None):
-        changes.append(f"名稱：`{before.name}` → `{after.name}`")
-    if getattr(before, "topic", None) != getattr(after, "topic", None):
-        changes.append("主題／說明已變更")
-    if getattr(before, "nsfw", None) != getattr(after, "nsfw", None):
-        changes.append(f"年齡限制：`{before.nsfw}` → `{after.nsfw}`")
-    if getattr(before, "slowmode_delay", None) != getattr(after, "slowmode_delay", None):
-        changes.append(f"慢速模式：`{before.slowmode_delay}s` → `{after.slowmode_delay}s`")
-    if getattr(before, "category", None) != getattr(after, "category", None):
-        b_cat = before.category.name if before.category else "無"
-        a_cat = after.category.name if after.category else "無"
-        changes.append(f"分類：`{b_cat}` → `{a_cat}`")
-
-    perm_fields = _format_overwrite_diff(before, after) if "_format_overwrite_diff" in globals() else []
-    if not changes and not perm_fields:
-        return
-
-    guild = after.guild
-    channel = None
-    for fn_name in ("get_log_channel", "_get_log_channel"):
-        fn = getattr(cog, fn_name, None)
-        if callable(fn):
-            for key in ("channel", "server", "guild", "member", "config", "general", "log"):
-                try:
-                    res = fn(guild, key)
-                    if hasattr(res, "__await__"):
-                        res = await res
-                    if res is not None:
-                        channel = res
-                        break
-                except Exception:
-                    continue
-            if channel is None:
-                try:
-                    res = fn(guild)
-                    if hasattr(res, "__await__"):
-                        res = await res
-                    channel = res
-                except Exception:
-                    pass
-            if channel is not None:
-                break
-
-    if channel is None:
-        return
-
-    actor_str = "未知／系統或自動操作"
-    if "_get_channel_actor" in globals():
-        actor_str = await _get_channel_actor(guild, after.id)
-
-    now_hk = datetime.now(timezone(timedelta(hours=8))).strftime("%Y/%m/%d %H:%M:%S (UTC+8)")
-    embed = discord.Embed(title="🔧 頻道已更新", color=0xD5EEFF)
-    embed.add_field(name="目標頻道", value=f"{after.mention} (`{after.id}`)", inline=False)
-    if changes:
-        embed.add_field(name="變更內容", value="\n".join(changes), inline=False)
-    for f_name, f_val in perm_fields:
-        embed.add_field(name=f_name, value=f_val, inline=False)
-    embed.add_field(name="操作人員", value=actor_str, inline=False)
-    embed.add_field(name="時間", value=now_hk, inline=False)
-
-    try:
-        await channel.send(embed=embed)
-    except (discord.Forbidden, discord.HTTPException):
-        pass
-
 
 class ServerLoggingCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -260,15 +265,6 @@ class ServerLoggingCog(commands.Cog):
     # ==================== 3. Server Events ====================
 
     @commands.Cog.listener()
-    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
-        mod = await fetch_audit_moderator(channel.guild, discord.AuditLogAction.channel_create, channel.id)
-        embed = self._base_embed("➕ 頻道已建立", guild=channel.guild)
-        embed.add_field(name="頻道名稱", value=f"{channel.mention} (`{channel.name}` / `{channel.id}`)", inline=False)
-        if mod:
-            embed.add_field(name="操作人員", value=f"{mod.mention} (`{mod.id}`)", inline=True)
-        await self._send_log(channel.guild, "server", embed)
-
-    @commands.Cog.listener()
     async def on_guild_channel_delete(self, channel: discord.abc.GuildChannel):
         mod = await fetch_audit_moderator(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
         embed = self._base_embed("➖ 頻道已刪除", guild=channel.guild)
@@ -276,27 +272,6 @@ class ServerLoggingCog(commands.Cog):
         if mod:
             embed.add_field(name="操作人員", value=f"{mod.mention} (`{mod.id}`)", inline=True)
         await self._send_log(channel.guild, "server", embed)
-
-    @commands.Cog.listener()
-    async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
-        await _emit_full_channel_update(self, before, after)
-
-        changes = []
-        if before.name != after.name:
-            changes.append(f"名稱：`{before.name}` ➔ `{after.name}`")
-        if getattr(before, "topic", None) != getattr(after, "topic", None):
-            changes.append(f"主題：`{before.topic or '無'}` ➔ `{after.topic or '無'}`")
-        if getattr(before, "slowmode_delay", None) != getattr(after, "slowmode_delay", None):
-            changes.append(f"慢速模式：`{before.slowmode_delay}秒` ➔ `{after.slowmode_delay}秒`")
-        if not changes:
-            return
-        mod = await fetch_audit_moderator(after.guild, discord.AuditLogAction.channel_update, after.id)
-        embed = self._base_embed("🔧 頻道已更新", guild=after.guild)
-        embed.add_field(name="目標頻道", value=f"{after.mention} (`{after.id}`)", inline=False)
-        embed.add_field(name="變更內容", value="\n".join(changes)[:1024], inline=False)
-        if mod:
-            embed.add_field(name="操作人員", value=f"{mod.mention} (`{mod.id}`)", inline=True)
-        await self._send_log(after.guild, "server", embed)
 
     @commands.Cog.listener()
     async def on_thread_create(self, thread: discord.Thread):
@@ -504,7 +479,31 @@ class ServerLoggingCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-        if member.bot or before.channel == after.channel:
+        if member.bot:
+            return
+        if before.channel == after.channel:
+            # 同一個頻道裡的狀態變化：開關麥、拒聽、伺服器靜音、直播、視訊
+            if after.channel is None:
+                return
+            changes = []
+            for attr, on_text, off_text in (
+                ("self_mute", "閉麥", "開麥"),
+                ("self_deaf", "拒聽", "取消拒聽"),
+                ("mute", "被伺服器靜音", "解除伺服器靜音"),
+                ("deaf", "被伺服器拒聽", "解除伺服器拒聽"),
+                ("self_stream", "開始直播", "結束直播"),
+                ("self_video", "開啟視訊", "關閉視訊"),
+            ):
+                b_val, a_val = getattr(before, attr, False), getattr(after, attr, False)
+                if bool(b_val) != bool(a_val):
+                    changes.append(on_text if a_val else off_text)
+            if not changes:
+                return
+            embed = self._base_embed("🎚️ 語音狀態變更", author=member)
+            embed.add_field(name="成員", value=f"{member.mention} (`{member.id}`)", inline=True)
+            embed.add_field(name="語音頻道", value=after.channel.mention, inline=True)
+            embed.add_field(name="變更", value="、".join(changes), inline=False)
+            await self._send_log(member.guild, "voice", embed, after.channel.id)
             return
 
         if before.channel is None and after.channel is not None:
@@ -654,9 +653,138 @@ class ServerLoggingCog(commands.Cog):
             conn.commit()
         await interaction.response.send_message(
             "<a:rivory_tick:1574809294598053929> 已關閉本伺服器的後台日誌系統。",
-            ephemeral=True
+            ephemeral=True)
+
+    async def _ch_audit_actor(self, guild: discord.Guild, target_id: int, actions: list):
+        """從審核日誌找是誰動了這個頻道。
+        只查跟這次變更有關的那幾種紀錄（權限變更查 overwrite_*、其他查 channel_update），
+        15 秒內、對象是這個頻道的裡面取時間最新的一筆。
+        原本是依固定順序找到第一筆就回傳、時間窗 60 秒：60 秒內有人改過名，權限變更就會記成改名的那個人。"""
+        me = guild.me
+        if not me or not me.guild_permissions.view_audit_log:
+            return None
+        now = datetime.datetime.now(datetime.timezone.utc)
+        best = None
+        for act in dict.fromkeys(a for a in actions if a is not None):
+            try:
+                async for entry in guild.audit_logs(limit=8, action=act):
+                    if (now - entry.created_at).total_seconds() > 15:
+                        continue
+                    t_id = getattr(entry.target, "id", None)
+                    extra_ch_id = getattr(getattr(entry, "extra", None), "channel", None)
+                    extra_ch_id = getattr(extra_ch_id, "id", extra_ch_id)
+                    if t_id == target_id or extra_ch_id == target_id:
+                        if best is None or entry.created_at > best.created_at:
+                            best = entry
+            except (discord.Forbidden, discord.HTTPException):
+                continue
+        return best.user if best else None
+
+    @commands.Cog.listener()
+    async def on_guild_channel_create(self, channel: discord.abc.GuildChannel):
+        guild = getattr(channel, "guild", None)
+        if not guild:
+            return
+        actor = await self._ch_audit_actor(guild, channel.id, [discord.AuditLogAction.channel_create])
+        tz_hk = datetime.timezone(datetime.timedelta(hours=8))
+        now_hk = datetime.datetime.now(tz_hk).strftime("%Y-%m-%d %H:%M:%S")
+        cat_name = channel.category.name if getattr(channel, "category", None) else "無分類"
+
+        embed = discord.Embed(
+            title="📁 新增頻道與權限審查",
+            color=0xD5EEFF,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.add_field(name="頻道名稱", value=f"{getattr(channel, 'mention', channel.name)} (`{channel.id}`)", inline=False)
+        embed.add_field(name="類型／分類", value=f"`{type(channel).__name__}` ｜ `{cat_name}`", inline=True)
+        embed.add_field(name="操作者", value=actor.mention if actor else "未知（未能於審核日誌確認）", inline=True)
+
+        ow_lines = _ch_create_ow_lines(getattr(channel, "overwrites", {}) or {})
+        embed.add_field(
+            name="初始權限覆寫審查",
+            value="\n".join(ow_lines)[:1024] if ow_lines else "沿用伺服器／分類預設權限（無額外覆寫）",
+            inline=False,
+        )
+        embed.set_footer(text=f"UTC+8 • {now_hk}")
+        await self._send_log(guild, "server", embed)
+
+    @commands.Cog.listener()
+    async def on_guild_channel_update(self, before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+        guild = getattr(after, "guild", None) or getattr(before, "guild", None)
+        if not guild:
+            return
+
+        details = []
+        if getattr(before, "name", None) != getattr(after, "name", None):
+            details.append(f"• **頻道名稱**：`{before.name}` → `{after.name}`")
+
+        b_cat = before.category.name if getattr(before, "category", None) else "無分類"
+        a_cat = after.category.name if getattr(after, "category", None) else "無分類"
+        if b_cat != a_cat:
+            details.append(f"• **所屬分類**：`{b_cat}` → `{a_cat}`")
+
+        b_topic = getattr(before, "topic", None)
+        a_topic = getattr(after, "topic", None)
+        if b_topic != a_topic:
+            details.append(f"• **頻道主題**：`{b_topic or '無'}` → `{a_topic or '無'}`")
+
+        b_slow = getattr(before, "slowmode_delay", None)
+        a_slow = getattr(after, "slowmode_delay", None)
+        if b_slow != a_slow:
+            details.append(f"• **慢速模式**：`{b_slow or 0}s` → `{a_slow or 0}s`")
+
+        b_nsfw = getattr(before, "nsfw", None)
+        a_nsfw = getattr(after, "nsfw", None)
+        if b_nsfw != a_nsfw:
+            details.append(f"• **限制級 (NSFW)**：`{'開啟' if b_nsfw else '關閉'}` → `{'開啟' if a_nsfw else '關閉'}`")
+
+        perm_changes = _ch_diff_ow_lines(
+            getattr(before, "overwrites", {}) or {},
+            getattr(after, "overwrites", {}) or {},
         )
 
+        if not details and not perm_changes:
+            return
 
-async def setup(bot: commands.Bot):
+        # 3 秒內相同頻道與相同變更內容去重，避免 Discord 連續觸發導致連發兩鋪
+        sig_key = (after.id, tuple(details), tuple(perm_changes))
+        now_ts = datetime.datetime.now(datetime.timezone.utc).timestamp()
+        if not hasattr(self, "_recent_ch_update_sigs"):
+            self._recent_ch_update_sigs = {}
+        self._recent_ch_update_sigs = {k: t for k, t in self._recent_ch_update_sigs.items() if now_ts - t < 3.0}
+        last_ts = self._recent_ch_update_sigs.get(sig_key, 0.0)
+        if now_ts - last_ts < 3.0:
+            return
+        self._recent_ch_update_sigs[sig_key] = now_ts
+
+        A = discord.AuditLogAction
+        audit_actions = []
+        if perm_changes:
+            audit_actions += [getattr(A, "overwrite_create", None), getattr(A, "overwrite_update", None), getattr(A, "overwrite_delete", None)]
+        if details:
+            audit_actions.append(A.channel_update)
+        actor = await self._ch_audit_actor(guild, after.id, audit_actions)
+        tz_hk = datetime.timezone(datetime.timedelta(hours=8))
+        now_hk = datetime.datetime.now(tz_hk).strftime("%Y-%m-%d %H:%M:%S")
+
+        embed = discord.Embed(
+            title="🔧 頻道更新與權限審查",
+            color=0xD5EEFF,
+            timestamp=datetime.datetime.now(datetime.timezone.utc),
+        )
+        embed.add_field(name="目標頻道", value=f"{getattr(after, 'mention', after.name)} (`{after.id}`)", inline=False)
+        embed.add_field(name="操作者", value=actor.mention if actor else "未知（未能於審核日誌確認）", inline=True)
+
+        if details:
+            embed.add_field(name="基本設定變更", value="\n".join(details)[:1024], inline=False)
+
+        embed.add_field(
+            name="權限變更明細",
+            value="\n".join(perm_changes)[:1024] if perm_changes else "無權限覆寫增減或權限未實質變更",
+            inline=False,
+        )
+        embed.set_footer(text=f"UTC+8 • {now_hk}")
+        await self._send_log(guild, "server", embed)
+
+async def setup(bot):
     await bot.add_cog(ServerLoggingCog(bot))

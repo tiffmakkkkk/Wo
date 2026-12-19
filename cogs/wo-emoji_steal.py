@@ -6,9 +6,15 @@ from discord import app_commands
 from discord.ext import commands
 from database import DEFAULT_EMBED_COLOR, has_bot_admin_permission
 
-TICK_EMOJI = "<a:rivory_tick:1574809294598053929>"
-CROSS_EMOJI = "<a:rivory_cross:1574809561204916264>"
-WARN_EMOJI = "<a:b_warn:1577897441074610176>"
+TICK_EMOJI = "<a:rivory_tick:1580161845518536824>"
+CROSS_EMOJI = "<a:rivory_cross:1580161520191672433>"
+WARN_EMOJI = "<a:warn:1580161540601151538>"
+LETTER_EMOJI = "<:letter:1583351241398820885>"
+ARROE_EMOJI = "<a:Double_headed_arrow:1580161597698084934>"
+BIN_EMOJI = "<:Bin:1583354336715612181>"
+CAKE_EMOJI = "<:Birthday_cake:1583361216204636262>"
+POPPER_EMOJI = "<a:party_popper:1583363944679215125>"
+MELODY_EMOJI = "<:Melody:1583370088243798139>"
 
 CUSTOM_EMOJI_RE = re.compile(r"^<(a?):([A-Za-z0-9_]{2,32}):(\d{15,22})>$")
 EMOJI_ID_RE = re.compile(r"^(\d{15,22})$")
@@ -110,7 +116,7 @@ class AddEmojiToServerButton(discord.ui.Button):
     def __init__(self, info: dict):
         super().__init__(
             label="新增至伺服器",
-            emoji="💎",
+            emoji="{MELODY_EMOJI}",
             style=discord.ButtonStyle.secondary,
             custom_id="add_emoji_to_server_btn"
         )
@@ -118,19 +124,19 @@ class AddEmojiToServerButton(discord.ui.Button):
 
     async def callback(self, interaction: discord.Interaction):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
-            await interaction.response.send_message(f"❌ 只能在伺服器內使用此功能。", ephemeral=True)
+            await interaction.response.send_message(f"{CROSS_EMOJI} 只能在伺服器內使用此功能。", ephemeral=True)
             return
 
         if not has_bot_admin_permission(interaction) and not interaction.user.guild_permissions.manage_emojis_and_stickers:
             await interaction.response.send_message(
-                f"❌ 你需要「管理表情與貼圖」或管理員權限才能新增表情至伺服器。",
+                f"{CROSS_EMOJI} 你需要「管理表情與貼圖」或管理員權限才能新增表情至伺服器。",
                 ephemeral=True
             )
             return
 
         if not interaction.guild.me or not interaction.guild.me.guild_permissions.manage_emojis_and_stickers:
             await interaction.response.send_message(
-                f"❌ 機器人缺少「管理表情與貼圖」權限，無法新增表情。",
+                f"{CROSS_EMOJI} 機器人缺少「管理表情與貼圖」權限，無法新增表情。",
                 ephemeral=True
             )
             return
@@ -142,7 +148,7 @@ class AddEmojiToServerButton(discord.ui.Button):
 
         if not img_bytes:
             await interaction.followup.send(
-                f"❌ 無法下載表情圖片，請確認表情或連結是否有效。",
+                f"{CROSS_EMOJI} 無法下載表情圖片，請確認表情或連結是否有效。",
                 ephemeral=True
             )
             return
@@ -155,14 +161,14 @@ class AddEmojiToServerButton(discord.ui.Button):
             )
         except discord.HTTPException as e:
             await interaction.followup.send(
-                f"❌ 新增表情失敗（可能已達伺服器表情上限或名稱不合法）：`{e}`",
+                f"{CROSS_EMOJI} 新增表情失敗（可能已達伺服器表情上限或名稱不合法）：`{e}`",
                 ephemeral=True
             )
             return
 
         emoji_display = f"<a:{created.name}:{created.id}>" if created.animated else f"<:{created.name}:{created.id}>"
         await interaction.followup.send(
-            f"✅ 已將 {emoji_display}（`{created.name}` · ID: `{created.id}`）新增至 **{interaction.guild.name}**！",
+            f"{TICK_EMOJI} 已將 {emoji_display}（`{created.name}` · ID: `{created.id}`）新增至 **{interaction.guild.name}**！",
             ephemeral=True
         )
 
@@ -186,7 +192,7 @@ class EmojiCloneCog(commands.Cog):
         info = parse_emoji_source(表情, 名稱)
         if not info:
             await interaction.response.send_message(
-                f"❌ 無法辨識的表情或連結格式。請輸入自訂表情、表情 ID，或有效的圖片網址。",
+                f"{CROSS_EMOJI} 無法辨識的表情或連結格式。請輸入自訂表情、表情 ID，或有效的圖片網址。",
                 ephemeral=True
             )
             return

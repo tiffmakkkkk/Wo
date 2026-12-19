@@ -3,6 +3,12 @@ from discord import app_commands
 from discord.ext import commands
 from database import DEFAULT_EMBED_COLOR, get_conn, is_bot_admin, now_hk_str
 
+TICK_EMOJI = "<a:rivory_tick:1580161845518536824>"
+CROSS_EMOJI = "<a:rivory_cross:1580161520191672433>"
+WARN_EMOJI = "<a:warn:1580161540601151538>"
+LETTER_EMOJI = "<:letter:1583351241398820885>"
+ARROE_EMOJI = "<a:Double_headed_arrow:1580161597698084934>"
+BIN_EMOJI = "<:Bin:1583354336715612181>"
 
 def get_anon_settings(guild_id: int):
     with get_conn() as conn:
@@ -38,7 +44,7 @@ class AnonSubmitModal(discord.ui.Modal, title="投遞匿名訊息"):
 
         if is_anon_banned(guild.id, interaction.user.id):
             await interaction.response.send_message(
-                "<a:rivory_cross:1574809561204916264> 你已被禁止使用本伺服器的匿名信箱功能。",
+                f"{CROSS_EMOJI} 你已被禁止使用本伺服器的匿名信箱功能。",
                 ephemeral=True
             )
             return
@@ -46,7 +52,7 @@ class AnonSubmitModal(discord.ui.Modal, title="投遞匿名訊息"):
         public_ch_id, log_ch_id = get_anon_settings(guild.id)
         if not public_ch_id or not log_ch_id:
             await interaction.response.send_message(
-                "⚠️ 伺服器尚未完成匿名頻道設定，請聯繫管理員使用 `/設定匿名頻道`。",
+                f"{WARN_EMOJI} 伺服器尚未完成匿名頻道設定，請聯繫管理員使用 `/設定匿名頻道`。",
                 ephemeral=True
             )
             return
@@ -55,26 +61,23 @@ class AnonSubmitModal(discord.ui.Modal, title="投遞匿名訊息"):
         log_channel = guild.get_channel(log_ch_id)
         if not public_channel or not log_channel:
             await interaction.response.send_message(
-                "⚠️ 找不到設定的匿名查看或後台頻道，請管理員重新設定。",
+                f"{WARN_EMOJI} 找不到設定的匿名查看或後台頻道，請管理員重新設定。",
                 ephemeral=True
             )
             return
 
         raw_text = self.content_input.value.strip()
-        # 防止成員透過匿名輸入 @everyone / @here 或亂標記身份組
         safe_mentions = discord.AllowedMentions.none()
 
-        # 1. 發送至「匿名查看」公開頻道（純文字，還原截圖 2 樣式）
         try:
             public_msg = await public_channel.send(raw_text, allowed_mentions=safe_mentions)
         except discord.Forbidden:
             await interaction.response.send_message(
-                "<a:rivory_cross:1574809561204916264> 機器人沒有權限在匿名查看頻道發送訊息。",
+                f"{CROSS_EMOJI} 機器人沒有權限在匿名查看頻道發送訊息。",
                 ephemeral=True
             )
             return
 
-        # 2. 發送至「匿名後台」頻道（Embed + 暴雷遮罩發送者 + 三顆管理按鈕）
         sent_time = now_hk_str("%d %B %Y at %H:%M")
         sender_tag = f"{interaction.user.name} ({interaction.user.id})"
 
@@ -87,7 +90,6 @@ class AnonSubmitModal(discord.ui.Modal, title="投遞匿名訊息"):
         log_view = AnonLogManageView(jump_url=public_msg.jump_url)
         log_msg = await log_channel.send(embed=log_embed, view=log_view)
 
-        # 3. 寫入資料庫，確保重啟機器人後按鈕依然能對應到這則訊息
         with get_conn() as conn:
             conn.execute("""
                 INSERT INTO anon_logs (
@@ -102,26 +104,25 @@ class AnonSubmitModal(discord.ui.Modal, title="投遞匿名訊息"):
             conn.commit()
 
         await interaction.response.send_message(
-            f"<a:rivory_tick:1574809294598053929> 匿名訊息已成功投遞至 {public_channel.mention}！",
+            f"{TICK_EMOJI} 匿名訊息已成功投遞至 {public_channel.mention}！",
             ephemeral=True
         )
 
 
 class AnonInboxView(discord.ui.View):
-    """貼在 #匿名信箱 的永久面板視圖"""
     def __init__(self):
         super().__init__(timeout=None)
 
     @discord.ui.button(
         label="匿名系統",
         style=discord.ButtonStyle.success,
-        emoji="📩",
+        emoji="{LETTER_EMOJI}",
         custom_id="anon_system:open_modal"
     )
     async def open_anon_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.guild and is_anon_banned(interaction.guild.id, interaction.user.id):
             await interaction.response.send_message(
-                "<a:rivory_cross:1574809561204916264> 你已被禁止使用匿名信箱功能。",
+                f"{WARN_EMOJI} 你已被禁止使用匿名信箱功能。",
                 ephemeral=True
             )
             return
@@ -129,7 +130,6 @@ class AnonInboxView(discord.ui.View):
 
 
 class AnonLogManageView(discord.ui.View):
-    """貼在 #匿名后台 每筆紀錄下方的永久管理按鈕"""
     def __init__(self, jump_url: str = None):
         super().__init__(timeout=None)
         if jump_url:
@@ -137,13 +137,13 @@ class AnonLogManageView(discord.ui.View):
                 label="前往目的地",
                 style=discord.ButtonStyle.link,
                 url=jump_url,
-                emoji="↗️"
+                emoji="{ARROE_EMOJI}"
             ))
 
     @discord.ui.button(
         label="刪除訊息",
         style=discord.ButtonStyle.danger,
-        emoji="🗑️",
+        emoji="{BIN_EMOJI}",
         custom_id="anon_system:delete_msg"
     )
     async def delete_public_message(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -154,7 +154,7 @@ class AnonLogManageView(discord.ui.View):
             ).fetchone()
 
         if not row:
-            await interaction.response.send_message("⚠️ 找不到此筆存檔資料（可能是舊紀錄）。", ephemeral=True)
+            await interaction.response.send_message(f"{WARN_EMOJI} 找不到此筆存檔資料（可能是舊紀錄）。", ephemeral=True)
             return
 
         pub_ch_id, pub_msg_id = row
@@ -168,7 +168,7 @@ class AnonLogManageView(discord.ui.View):
                 deleted_status = "公開訊息先前已被刪除"
             except discord.Forbidden:
                 await interaction.response.send_message(
-                    "<a:rivory_cross:1574809561204916264> 機器人沒有權限刪除該頻道的訊息。",
+                    f"{CROSS_EMOJI} 機器人沒有權限刪除該頻道的訊息。",
                     ephemeral=True
                 )
                 return
@@ -193,7 +193,7 @@ class AnonLogManageView(discord.ui.View):
             ).fetchone()
 
             if not row:
-                await interaction.response.send_message("⚠️ 找不到此筆存檔資料。", ephemeral=True)
+                await interaction.response.send_message(f"{WARN_EMOJI} 找不到此筆存檔資料。", ephemeral=True)
                 return
 
             sender_id, sender_tag = row
@@ -210,7 +210,7 @@ class AnonLogManageView(discord.ui.View):
             embed.set_footer(text=f"已封鎖該用戶使用匿名功能 • 操作者：{interaction.user.display_name} ({now_hk_str()})")
         await interaction.response.edit_message(embed=embed, view=self)
         await interaction.followup.send(
-            f"<a:rivory_tick:1574809294598053929> 已禁止 `{sender_tag}` 繼續使用匿名信箱（如需解封請使用 `/匿名解封`）。",
+            f"{TICK_EMOJI} 已禁止 `{sender_tag}` 繼續使用匿名信箱（如需解封請使用 `/匿名解封`）。",
             ephemeral=True
         )
 
@@ -220,7 +220,6 @@ class AnonCog(commands.Cog):
         self.bot = bot
 
     async def cog_load(self):
-        # 註冊永久按鈕監聽，重啟機器人後點擊舊面板或舊後台按鈕依然有效
         self.bot.add_view(AnonInboxView())
         self.bot.add_view(AnonLogManageView())
 
@@ -244,7 +243,7 @@ class AnonCog(commands.Cog):
             conn.commit()
 
         await interaction.response.send_message(
-            f"<a:rivory_tick:1574809294598053929> 匿名系統頻道已設定完成！\n"
+            f"{TICK_EMOJI} 匿名系統頻道已設定完成！\n"
             f"• **匿名查看頻道**：{匿名查看頻道.mention}\n"
             f"• **匿名後台頻道**：{匿名後台頻道.mention}",
             ephemeral=True
@@ -280,7 +279,7 @@ class AnonCog(commands.Cog):
 
         await 頻道.send(embed=embed, view=AnonInboxView())
         await interaction.response.send_message(
-            f"<a:rivory_tick:1574809294598053929> 已在 {頻道.mention} 發送匿名系統面板！",
+            f"{TICK_EMOJI} 已在 {頻道.mention} 發送匿名系統面板！",
             ephemeral=True
         )
 
@@ -291,7 +290,7 @@ class AnonCog(commands.Cog):
         clean_id = 使用者編號.strip("<@!> ")
         if not clean_id.isdigit():
             await interaction.response.send_message(
-                "<a:rivory_cross:1574809561204916264> 請輸入正確的純數字使用者 ID。",
+                f"{CROSS_EMOJI} 請輸入正確的純數字使用者 ID。",
                 ephemeral=True
             )
             return
@@ -307,15 +306,16 @@ class AnonCog(commands.Cog):
 
         if deleted:
             await interaction.response.send_message(
-                f"<a:rivory_tick:1574809294598053929> 已解除 `<@{clean_id}>` (`{clean_id}`) 的匿名信箱封鎖。",
+                f"{TICK_EMOJI} 已解除 `<@{clean_id}>` (`{clean_id}`) 的匿名信箱封鎖。",
                 ephemeral=True
             )
         else:
             await interaction.response.send_message(
-                f"⚠️ 用戶 `{clean_id}` 目前並不在匿名封鎖名單中。",
+                f"{WARN_EMOJI} 用戶 `{clean_id}` 目前並不在匿名封鎖名單中。",
                 ephemeral=True
             )
 
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(AnonCog(bot))
+

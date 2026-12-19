@@ -1,8 +1,14 @@
 import datetime
+import json
+from typing import Optional
+
 import discord
 from discord import app_commands
 from discord.ext import commands
-from database import DEFAULT_EMBED_COLOR, HK_TZ, get_conn, is_bot_admin
+from database import DEFAULT_EMBED_COLOR, HK_TZ, get_conn, is_bot_admin, now_hk_str, parse_hex_color
+
+TICK_EMOJI = "<a:rivory_tick:1574809294598053929>"
+TARGET_NAMES = {"human": "真人", "bot": "機器人"}
 
 ALIGN_LABELS = {
     "left": "靠左（原樣不加空白）",
@@ -37,6 +43,66 @@ PANEL_DEFAULTS = {
         "footer_template": "總加成 {count} 次",
     },
 }
+
+
+def ensure_join_role_table(conn) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS join_roles (
+            guild_id INTEGER NOT NULL,
+            target TEXT NOT NULL,
+            role_ids_json TEXT NOT NULL,
+            updated_by INTEGER,
+            updated_at TEXT,
+            PRIMARY KEY (guild_id, target)
+        )
+    """)
+
+
+def get_join_role_ids(guild_id: int, target: str) -> list[int]:
+    """target：human（真人）／bot（機器人）。沒設定就回空的。"""
+    with get_conn() as conn:
+        ensure_join_role_table(conn)
+        row = conn.execute(
+            "SELECT role_ids_json FROM join_roles WHERE guild_id = ? AND target = ?", (guild_id, target)
+        ).fetchone()
+    if not row:
+        return []
+    try:
+        return [int(rid) for rid in json.loads(row[0])]
+    except (TypeError, ValueError):
+        return []
+
+
+def set_join_role_ids(guild_id: int, target: str, role_ids: list[int], user_id: int):
+    with get_conn() as conn:
+        ensure_join_role_table(conn)
+        conn.execute("""
+            INSERT OR REPLACE INTO join_roles (guild_id, target, role_ids_json, updated_by, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+        """, (guild_id, target, json.dumps(role_ids), user_id, now_hk_str()))
+        conn.commit()
+
+
+def clear_join_roles(guild_id: int, target: str):
+    with get_conn() as conn:
+        ensure_join_role_table(conn)
+        conn.execute("DELETE FROM join_roles WHERE guild_id = ? AND target = ?", (guild_id, target))
+        conn.commit()
+
+
+def describe_roles(guild: discord.Guild, role_ids: list[int]) -> str:
+    if not role_ids:
+        return "（未設定）"
+    parts = []
+    for rid in role_ids:
+        role = guild.get_role(rid)
+        if not role:
+            parts.append(f"`{rid}`（身份組已被刪除）")
+        elif not role.is_assignable():
+            parts.append(f"{role.mention}（排在機器人上面，目前發不出去）")
+        else:
+            parts.append(role.mention)
+    return "、".join(parts)
 
 
 def _format_line_align(line: str, align_mode: str = "left", width: int = 34) -> str:
@@ -112,6 +178,7 @@ def _init_tables():
         cols = [r[1] for r in conn.execute("PRAGMA table_info(welcome_panel_settings)").fetchall()]
         if cols and "align_mode" not in cols:
             conn.execute("ALTER TABLE welcome_panel_settings ADD COLUMN align_mode TEXT DEFAULT 'left'")
+        ensure_join_role_table(conn)
         conn.commit()
 
 
@@ -386,7 +453,7 @@ class EventBasicInfoModal(discord.ui.Modal, title="編輯基本資訊（顏色 /
             cfg["embed_color"] = raw_c
         except ValueError:
             await interaction.response.send_message(
-                f"❌ 色碼格式不正確，請輸入例如 `#d5eeff`。",
+                "❌ 色碼格式不正確，請輸入例如 `#d5eeff`。",
                 ephemeral=True,
             )
             return
@@ -451,7 +518,7 @@ class EventFooterModal(discord.ui.Modal, title="編輯底部資訊（Footer）")
             offset_val = int(self.offset_input.value.strip())
         except ValueError:
             await interaction.response.send_message(
-                f"❌ 計數偏移必須是整數（例如 `0` 或 `5`）。",
+                "❌ 計數偏移必須是整數（例如 `0` 或 `5`）。",
                 ephemeral=True,
             )
             return
@@ -488,13 +555,13 @@ class EventImagesModal(discord.ui.Modal, title="編輯圖片（大圖 / 縮圖�
         thumb = self.thumb_input.value.strip()
         if img and not img.startswith(("http://", "https://")):
             await interaction.response.send_message(
-                f"❌ 橫幅大圖網址必須以 `http://` 或 `https://` 開頭。",
+                "❌ 橫幅大圖網址必須以 `http://` 或 `https://` 開頭。",
                 ephemeral=True,
             )
             return
         if thumb and not thumb.startswith(("http://", "https://")):
             await interaction.response.send_message(
-                f"❌ 右上角縮圖網址必須以 `http://` 或 `https://` 開頭。",
+                "❌ 右上角縮圖網址必須以 `http://` 或 `https://` 開頭。",
                 ephemeral=True,
             )
             return
@@ -518,7 +585,7 @@ class EventChannelSelect(discord.ui.ChannelSelect):
     async def callback(self, interaction: discord.Interaction):
         view: EventEditorView = self.view
         if interaction.user.id != view.owner_id:
-            await interaction.response.send_message(f"❌ 只有開啟此面板的管理員可以操作。", ephemeral=True)
+            await interaction.response.send_message("❌ 只有開啟此面板的管理員可以操作。", ephemeral=True)
             return
         cfg = _get_panel_config(interaction.guild.id, view.panel_type)
         cfg["channel_id"] = self.values[0].id
@@ -536,7 +603,7 @@ class EventEditorView(discord.ui.View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
-                f"❌ 只有開啟此編輯面板的管理員可以調整設定。",
+                "❌ 只有開啟此編輯面板的管理員可以調整設定。",
                 ephemeral=True,
             )
             return False
@@ -608,6 +675,22 @@ class WelcomeBoostCog(commands.Cog):
         self.bot = bot
         _init_tables()
 
+    async def give_join_roles(self, member: discord.Member):
+        target = "bot" if member.bot else "human"
+        role_ids = get_join_role_ids(member.guild.id, target)
+        if not role_ids:
+            return
+        roles = [
+            role for role in (member.guild.get_role(rid) for rid in role_ids)
+            if role and role.is_assignable() and role not in member.roles
+        ]
+        if not roles:
+            return
+        try:
+            await member.add_roles(*roles, reason=f"進團身份（{TARGET_NAMES[target]}）")
+        except discord.HTTPException as e:
+            print(f"[進團身份] 給 {member}（{member.id}）身份組失敗：{e}")
+
     async def _dispatch_event(self, guild: discord.Guild, member: discord.Member | discord.User, panel_type: str):
         cfg = _get_panel_config(guild.id, panel_type)
         if not cfg.get("enabled") or not cfg.get("channel_id"):
@@ -623,9 +706,13 @@ class WelcomeBoostCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
-        if member.bot or not member.guild:
+        if not member.guild:
             return
-        await self._dispatch_event(member.guild, member, "welcome")
+        # 伺服器有開「成員審核／規則確認」時，真人要等他按完同意再給，不然等於替他跳過審核
+        if member.bot or not member.pending:
+            await self.give_join_roles(member)
+        if not member.bot:
+            await self._dispatch_event(member.guild, member, "welcome")
 
     @commands.Cog.listener()
     async def on_member_remove(self, member: discord.Member):
@@ -646,7 +733,11 @@ class WelcomeBoostCog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_member_update(self, before: discord.Member, after: discord.Member):
-        if after.bot or not after.guild:
+        if not after.guild:
+            return
+        if before.pending and not after.pending and not after.bot:
+            await self.give_join_roles(after)
+        if after.bot:
             return
         # 伺服器有開「加成系統訊息」時交給 on_message，避免第一次加成發兩則；
         # 這裡只在系統訊息被關掉時補位（這種情況只抓得到第一次加成）
@@ -654,6 +745,129 @@ class WelcomeBoostCog(commands.Cog):
             return
         if before.premium_since is None and after.premium_since is not None:
             await self._dispatch_event(after.guild, after, "boost")
+
+    @app_commands.command(name="進團身份", description="設定新成員進伺服器時自動給的身份組，真人與機器人分開設（團內管理員／管理員專用）")
+    @app_commands.describe(
+        對象="這組身份組給真人還是機器人（不選＝查看目前的設定）",
+        身份組="進伺服器就自動給的身份組（一次最多帶 10 個，再下一次會加進去）",
+        身份組2="（選填）",
+        身份組3="（選填）",
+        身份組4="（選填）",
+        身份組5="（選填）",
+        身份組6="（選填）",
+        身份組7="（選填）",
+        身份組8="（選填）",
+        身份組9="（選填）",
+        身份組10="（選填）",
+        動作="加入（預設）、從這一組移除，或整組清空",
+    )
+    @app_commands.choices(
+        對象=[
+            app_commands.Choice(name="真人", value="human"),
+            app_commands.Choice(name="機器人", value="bot"),
+        ],
+        動作=[
+            app_commands.Choice(name="加入", value="add"),
+            app_commands.Choice(name="移除", value="remove"),
+            app_commands.Choice(name="清空", value="clear"),
+        ],
+    )
+    @is_bot_admin()
+    async def join_role(
+        self,
+        interaction: discord.Interaction,
+        對象: Optional[app_commands.Choice[str]] = None,
+        身份組: Optional[discord.Role] = None,
+        身份組2: Optional[discord.Role] = None,
+        身份組3: Optional[discord.Role] = None,
+        身份組4: Optional[discord.Role] = None,
+        身份組5: Optional[discord.Role] = None,
+        身份組6: Optional[discord.Role] = None,
+        身份組7: Optional[discord.Role] = None,
+        身份組8: Optional[discord.Role] = None,
+        身份組9: Optional[discord.Role] = None,
+        身份組10: Optional[discord.Role] = None,
+        動作: Optional[app_commands.Choice[str]] = None,
+    ):
+        guild = interaction.guild
+        if not guild:
+            await interaction.response.send_message("⚠️ 這個指令要在伺服器裡用。", ephemeral=True)
+            return
+
+        roles: list[discord.Role] = []
+        for role in (身份組, 身份組2, 身份組3, 身份組4, 身份組5, 身份組6, 身份組7, 身份組8, 身份組9, 身份組10):
+            if role and role not in roles:
+                roles.append(role)
+
+        if 對象 is None:
+            if roles or 動作:
+                await interaction.response.send_message("⚠️ 請先選「對象」：真人或機器人。", ephemeral=True)
+                return
+            embed = discord.Embed(
+                title="進團身份",
+                description="新成員進伺服器時自動給的身份組。只對設定之後進來的成員有效，已經在伺服器裡的不會補發。",
+                color=parse_hex_color(DEFAULT_EMBED_COLOR),
+            )
+            embed.add_field(name="真人", value=describe_roles(guild, get_join_role_ids(guild.id, "human")), inline=False)
+            embed.add_field(name="機器人", value=describe_roles(guild, get_join_role_ids(guild.id, "bot")), inline=False)
+            embed.set_footer(text="伺服器有開規則確認的話，真人會在按完同意之後才拿到")
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+            return
+
+        target = 對象.value
+        name = TARGET_NAMES[target]
+        action = 動作.value if 動作 else "add"
+        current = get_join_role_ids(guild.id, target)
+
+        if action == "clear":
+            clear_join_roles(guild.id, target)
+            await interaction.response.send_message(
+                f"{TICK_EMOJI} 已清空{name}的進團身份（原本 {len(current)} 個）。", ephemeral=True
+            )
+            return
+
+        if not roles:
+            await interaction.response.send_message(
+                f"⚠️ 請至少選一個身份組；要把{name}那一組整個拿掉的話「動作」選清空。", ephemeral=True
+            )
+            return
+
+        if action == "remove":
+            remove_ids = {role.id for role in roles}
+            left = [rid for rid in current if rid not in remove_ids]
+            if left:
+                set_join_role_ids(guild.id, target, left, interaction.user.id)
+            else:
+                clear_join_roles(guild.id, target)
+            await interaction.response.send_message(
+                f"{TICK_EMOJI} 已從{name}的進團身份拿掉：{'、'.join(role.mention for role in roles)}。"
+                f"\n現在{name}進來會拿到：{describe_roles(guild, left)}",
+                ephemeral=True,
+            )
+            return
+
+        unusable = [role for role in roles if role.is_default() or role.managed]
+        if unusable:
+            await interaction.response.send_message(
+                f"⚠️ 這幾個身份組不能拿來當進團身份：{'、'.join(role.mention for role in unusable)}"
+                "（@everyone、機器人或整合服務自帶的身份組沒辦法手動發）。",
+                ephemeral=True,
+            )
+            return
+
+        merged = current + [role.id for role in roles if role.id not in current]
+        set_join_role_ids(guild.id, target, merged, interaction.user.id)
+        text = (
+            f"{TICK_EMOJI} 設定成功！之後進伺服器的{name}會自動拿到（共 {len(merged)} 個）：{describe_roles(guild, merged)}。"
+            "\n要再加就再下一次指令；要拿掉某幾個，「動作」選移除。已經在伺服器裡的成員不會補發。"
+        )
+        too_high = [role for role in roles if not role.is_assignable()]
+        if too_high:
+            text += (
+                f"\n⚠️ {'、'.join(role.mention for role in too_high)} 排在機器人的身份組上面，現在還發不出去；"
+                "到「伺服器設定 → 身份組」把機器人的身份組拖到它們上面就好。"
+            )
+        await interaction.response.send_message(text, ephemeral=True)
 
     async def _open_editor(self, interaction: discord.Interaction, panel_type: str):
         if not interaction.guild or not isinstance(interaction.user, discord.Member):
@@ -678,7 +892,7 @@ class WelcomeBoostCog(commands.Cog):
             return
         target_ch = target_channel or interaction.channel
         if not isinstance(target_ch, discord.TextChannel):
-            await interaction.response.send_message(f"❌ 只能在一般文字頻道使用此指令。", ephemeral=True)
+            await interaction.response.send_message("❌ 只能在一般文字頻道使用此指令。", ephemeral=True)
             return
 
         label = PANEL_DEFAULTS[panel_type]["title_label"]
@@ -702,7 +916,7 @@ class WelcomeBoostCog(commands.Cog):
                 ephemeral=True,
             )
 
-# --- 加入訊息指令 ---
+    # --- 加入訊息指令 ---
     @app_commands.command(name="編輯加入訊息", description="開啟加入訊息互動表單編輯器，即時調整樣式並查看預覽（管理員專用）")
     @is_bot_admin()
     async def edit_welcome_panel(self, interaction: discord.Interaction):
@@ -741,4 +955,3 @@ class WelcomeBoostCog(commands.Cog):
 
 async def setup(bot: commands.Bot):
     await bot.add_cog(WelcomeBoostCog(bot))
-

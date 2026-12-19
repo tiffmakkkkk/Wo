@@ -60,16 +60,16 @@ class CheckinCog(commands.Cog):
             try:
                 channel = await self.bot.fetch_channel(target_channel_id)
             except Exception as e:
-                return None, f"<a:rivory_cross:1574809561204916264> 無法讀取目標頻道：{e}"
+                return None, f"<a:rivory_cross:1580161520191672433> 無法讀取目標頻道：{e}"
 
         try:
             target_msg = await channel.fetch_message(target_message_id)
         except discord.NotFound:
-            return None, "<a:rivory_cross:1574809561204916264> 找不到該目標訊息（可能已被刪除）。"
+            return None, "<a:rivory_cross:1580161520191672433> 找不到該目標訊息（可能已被刪除）。"
         except discord.Forbidden:
-            return None, "<a:rivory_cross:1574809561204916264> 機器人沒有權限讀取該頻道的訊息或歷史記錄。"
+            return None, "<a:rivory_cross:1580161520191672433> 機器人沒有權限讀取該頻道的訊息或歷史記錄。"
         except Exception as e:
-            return None, f"<a:rivory_cross:1574809561204916264> 讀取目標訊息失敗：{e}"
+            return None, f"<a:rivory_cross:1580161520191672433> 讀取目標訊息失敗：{e}"
 
         # 1. 取得該訊息中被直接標記 (@成員) 以及被標記身份組 (@身份組) 的所有成員（排除機器人）
         mentioned_ids = []
@@ -276,7 +276,7 @@ class CheckinCog(commands.Cog):
 
         emoji_info = f"\n**指定表情**：{指定表情回應.strip()}" if 指定表情回應 else "\n**統計表情**：任何表情反應"
         embed = discord.Embed(
-            title="<a:rivory_tick:1574809294598053929> 已建立預約簽到檢查",
+            title="<a:rivory_tick:1580161845518536824> 已建立預約簽到檢查",
             description=(
                 f"**結算目標**：[簽到]({clean_url})\n"
                 f"**預約結算時間**：`{formatted_dl}` (UTC+8)"
