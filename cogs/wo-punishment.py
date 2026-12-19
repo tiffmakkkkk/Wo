@@ -23,7 +23,7 @@ def get_punishment_log_channel(guild: discord.Guild):
     return guild.get_channel(row[0]) if row and row[0] else None
 
 
-class PunishmentCog(commands.Cog):
+class PunishmentRecordCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
 
@@ -583,4 +583,5 @@ class PunishmentCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot):
-    await bot.add_cog(PunishmentCog(bot))
+    await bot.add_cog(PunishmentRecordCog(bot))
+```[span_2](start_span)[span_2](end_span)
