@@ -618,4 +618,5 @@ class PunishmentCog(commands.Cog):
 
 
 async def setup(bot: commands.Bot):
-    await bot.add_cog(ModerationCog(bot))
+    await bot.add_cog(PunishmentCog(bot))
+
